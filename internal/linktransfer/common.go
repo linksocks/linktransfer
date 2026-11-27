@@ -220,17 +220,21 @@ func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token strin
 			WithSocksPort(port).
 			WithSocksWaitServer(true).
 			WithReconnect(true).
+			// The relay rejects the transfer token until the sender has
+			// registered it, so keep retrying: `recv` may start before `send`.
+			WithRetryAuthFailure(true).
 			WithLogger(logger).
 			WithEntryAccessControl(ac)
 		if err := applyDirectMode(opt, t.DirectMode); err != nil {
 			return nil, err
 		}
 
-		client = linksocks.NewLinkSocksClient(token, opt)
-		if err := client.WaitReady(ctx, 0); err != nil {
-			client.Close()
-			continue
+		c := linksocks.NewLinkSocksClient(token, opt)
+		if err := c.WaitReady(ctx, 0); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("tunnel failed: %w", err)
 		}
+		client = c
 		socksPort = port
 		break
 	}
