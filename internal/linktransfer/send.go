@@ -6,11 +6,13 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/linksocks/croc/src/croc"
 	"github.com/linksocks/croc/src/models"
+	"github.com/linksocks/linksocks/linksocks"
 	"github.com/spf13/cobra"
 )
 
@@ -89,7 +91,8 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 			}
 			defer trt.close()
 
-			status("\nOn the other computer run:\n  lt recv %s\n\n", code)
+			recvHint := recvCommand(code, tunnel)
+			status("\nOn the other computer run:\n  %s\n\n", recvHint)
 
 			// Keep the sender available after a live receiver drops.
 			const maxRetries = 3
@@ -101,14 +104,14 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 				if attempt > 0 {
 					if connectedOnce {
 						if !waitingForReceiver {
-							status("\nReceiver left. Waiting for a new receiver with the same code...\n  lt recv %s\n\n", code)
+							status("\nReceiver left. Waiting for a new receiver with the same code...\n  %s\n\n", recvHint)
 							waitingForReceiver = true
 						}
 					} else {
 						if attempt > maxRetries {
 							break
 						}
-						status("\nTransfer failed (%v). Retrying with the same code (%d/%d)...\n  lt recv %s\n\n", sendErr, attempt, maxRetries, code)
+						status("\nTransfer failed (%v). Retrying with the same code (%d/%d)...\n  %s\n\n", sendErr, attempt, maxRetries, recvHint)
 					}
 				}
 
@@ -198,6 +201,22 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 	addTunnelFlags(cmd, &tunnel)
 
 	return cmd
+}
+
+// recvCommand renders the receiver command for the current tunnel settings so
+// the printed hint always matches the sender's relay address and port layout.
+func recvCommand(code string, t tunnelOptions) string {
+	parts := []string{"lt", "recv", code}
+	if t.URL != defaultWSURL {
+		parts = append(parts, "--url", t.URL)
+	}
+	if t.Threads != defaultThreads {
+		parts = append(parts, "--threads", strconv.Itoa(t.Threads))
+	}
+	if t.DirectMode != "" && t.DirectMode != string(linksocks.DirectModeAuto) {
+		parts = append(parts, "--direct-mode", t.DirectMode)
+	}
+	return strings.Join(parts, " ")
 }
 
 func buildSendOptions(code, text string, zipFolder, noCompress, gitIgnore, yes, ask, quiet bool, exclude []string, throttleUpload string) croc.Options {
