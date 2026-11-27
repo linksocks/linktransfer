@@ -2,6 +2,7 @@ package linktransfer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -274,5 +275,188 @@ func TestE2ERecvStdout(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("stdout mode should not leave files, found: %v", entries)
+	}
+}
+
+func TestE2ERecvBeforeSend(t *testing.T) {
+	wsURL := startLocalWSRelay(t)
+	code := newE2ECode()
+
+	srcFile := filepath.Join(t.TempDir(), "payload.bin")
+	payload := strings.Repeat("recv-first\n", 4096)
+	mustWriteFile(t, srcFile, payload)
+
+	recvDir := filepath.Join(t.TempDir(), "out")
+	if err := os.MkdirAll(recvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.Setenv("LINKSOCKS_TOKEN", e2eTunnelToken)
+
+	common := []string{"--url", wsURL, "--code", code, "--direct-mode", "relay-only"}
+	recvCmd := newRecvCmd(ctx)
+	recvCmd.SetArgs(append(common, code, "--out", recvDir))
+	sendCmd := newSendCmd(ctx)
+	sendCmd.SetArgs(append(common, srcFile))
+
+	recvCh := make(chan error, 1)
+	sendCh := make(chan error, 1)
+	go func() { recvCh <- recvCmd.Execute() }()
+	time.Sleep(2 * time.Second)
+	go func() { sendCh <- sendCmd.Execute() }()
+
+	var res e2eResult
+	deadline := time.Now().Add(60 * time.Second)
+	for completed := 0; completed < 2; {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("recv-first transfer timed out (send: %v, recv: %v)", res.sendErr, res.recvErr)
+		}
+		select {
+		case res.sendErr = <-sendCh:
+			completed++
+		case res.recvErr = <-recvCh:
+			completed++
+		case <-time.After(time.Second):
+		}
+	}
+	if res.sendErr != nil || res.recvErr != nil {
+		t.Fatalf("recv-first transfer failed: send=%v recv=%v", res.sendErr, res.recvErr)
+	}
+
+	got, err := os.ReadFile(filepath.Join(recvDir, "payload.bin"))
+	if err != nil {
+		t.Fatalf("received file missing: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatal("received content mismatch")
+	}
+}
+
+func TestE2EEmptyFileKeepsExistingFile(t *testing.T) {
+	wsURL := startLocalWSRelay(t)
+	code := newE2ECode()
+
+	srcFile := filepath.Join(t.TempDir(), "important.txt")
+	mustWriteFile(t, srcFile, "")
+
+	recvDir := t.TempDir()
+	destination := filepath.Join(recvDir, "important.txt")
+	mustWriteFile(t, destination, "existing valuable content")
+
+	// The overwrite prompt reads stdin; EOF is the "no" answer.
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = devNull
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		devNull.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	t.Setenv("LINKSOCKS_TOKEN", e2eTunnelToken)
+
+	common := []string{"--url", wsURL, "--code", code, "--direct-mode", "relay-only"}
+	sendCmd := newSendCmd(ctx)
+	sendCmd.SetArgs(append(common, srcFile))
+	recvCmd := newRecvCmd(ctx)
+	recvCmd.SetArgs(append(common, code, "--out", recvDir))
+
+	sendCh := make(chan error, 1)
+	go func() { sendCh <- sendCmd.Execute() }()
+	time.Sleep(500 * time.Millisecond)
+
+	// The receiver declines to overwrite and finishes. The sender stays
+	// available for another receiver by design, so only the receiver's
+	// result is checked.
+	recvDone := make(chan error, 1)
+	go func() { recvDone <- recvCmd.Execute() }()
+
+	select {
+	case err := <-recvDone:
+		if err != nil {
+			t.Fatalf("receiver failed: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		cancel()
+		t.Fatal("receiver did not finish after skipping the file")
+	}
+
+	got, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "existing valuable content" {
+		t.Fatalf("existing file was replaced without --overwrite or a prompt: got %q", got)
+	}
+
+	cancel()
+	select {
+	case <-sendCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("sender did not stop after cancellation")
+	}
+}
+
+func TestE2ERecvStopsOnLocalFileError(t *testing.T) {
+	wsURL := startLocalWSRelay(t)
+	code := newE2ECode()
+
+	srcFile := filepath.Join(t.TempDir(), "payload.bin")
+	mustWriteFile(t, srcFile, "payload")
+
+	recvDir := t.TempDir()
+	// The destination path is an existing directory, so writing the file
+	// fails permanently.
+	if err := os.Mkdir(filepath.Join(recvDir, "payload.bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	t.Setenv("LINKSOCKS_TOKEN", e2eTunnelToken)
+
+	common := []string{"--url", wsURL, "--code", code, "--direct-mode", "relay-only"}
+	sendCmd := newSendCmd(ctx)
+	sendCmd.SetArgs(append(common, srcFile))
+	recvCmd := newRecvCmd(ctx)
+	recvCmd.SetArgs(append(common, code, "--out", recvDir, "--overwrite"))
+
+	sendCh := make(chan error, 1)
+	go func() { sendCh <- sendCmd.Execute() }()
+	time.Sleep(500 * time.Millisecond)
+
+	recvErr := recvCmd.Execute()
+	if recvErr == nil {
+		cancel()
+		t.Fatal("expected the receiver to report the local file error")
+	}
+	if errors.Is(recvErr, context.DeadlineExceeded) || errors.Is(recvErr, context.Canceled) {
+		t.Fatalf("receiver waited for the context instead of reporting the local error: %v", recvErr)
+	}
+	if !strings.Contains(recvErr.Error(), "could not create") {
+		t.Fatalf("receive error = %v, want the local file creation error", recvErr)
+	}
+
+	cancel()
+	select {
+	case <-sendCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("sender did not stop after the receiver failed")
 	}
 }

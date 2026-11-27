@@ -183,3 +183,54 @@ func TestWatchPeerDisconnectIgnoresStaleClosedSignal(t *testing.T) {
 		t.Fatal("watchPeerDisconnect() did not detect the lost partner")
 	}
 }
+
+func TestReceiverTunnelWaitsForSender(t *testing.T) {
+	wsURL := startLocalWSRelay(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		trt, err := startReceiverTunnel(ctx, tunnelOptions{URL: wsURL, Threads: 4, DirectMode: "relay-only"}, "wait-code-123", "unregistered-token")
+		if trt != nil {
+			trt.close()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		cancel()
+		t.Fatalf("startReceiverTunnel returned %v before the sender registered its token", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("startReceiverTunnel error = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("startReceiverTunnel did not return after cancellation")
+	}
+}
+
+func TestRecvCommandHint(t *testing.T) {
+	defaults := recvCommand("abc123", tunnelOptions{
+		URL:     defaultWSURL,
+		Threads: defaultThreads,
+	})
+	if defaults != "lt recv abc123" {
+		t.Fatalf("default hint = %q, want %q", defaults, "lt recv abc123")
+	}
+
+	custom := recvCommand("abc123", tunnelOptions{
+		URL:        "ws://relay.example:9000",
+		Threads:    8,
+		DirectMode: "relay-only",
+	})
+	want := "lt recv abc123 --url ws://relay.example:9000 --threads 8 --direct-mode relay-only"
+	if custom != want {
+		t.Fatalf("custom hint = %q, want %q", custom, want)
+	}
+}
