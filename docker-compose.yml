@@ -1,20 +1,15 @@
-version: "3.8"
-
+# Self-hosted relay for linktransfer.
+#
+#   LINKSOCKS_TOKEN=$(openssl rand -hex 16) docker compose up -d
+#
+# Then on both machines use the relay URL, and on the sender the same token:
+#
+#   LINKSOCKS_TOKEN=<token> lt send ./file --url ws://<host>:8765
+#   lt recv <code> --url ws://<host>:8765
 services:
-  linktransfer-relay:
-    build: .
-    command: ["relay", "--host", "0.0.0.0", "--port", "9009", "--transfers", "5"]
-    ports:
-      - "9009:9009"
-      - "9010:9010"
-      - "9011:9011"
-      - "9012:9012"
-      - "9013:9013"
-    restart: unless-stopped
-
-  linktransfer-tunnel:
-    build: .
-    command: ["tunnel", "server", "--host", "0.0.0.0", "--port", "8765"]
+  linksocks:
+    image: jackzzs/linksocks:latest
+    command: ["server", "-H", "0.0.0.0", "-P", "8765", "-t", "${LINKSOCKS_TOKEN:?set LINKSOCKS_TOKEN}", "-r", "-a"]
     ports:
       - "8765:8765"
     restart: unless-stopped
