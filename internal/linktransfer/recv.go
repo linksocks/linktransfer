@@ -33,6 +33,17 @@ func normalizeRecvError(code string, err error) error {
 	return err
 }
 
+// isLocalWriteError reports receiver-side filesystem errors that reconnecting
+// cannot resolve, for example a directory where the file must be written.
+func isLocalWriteError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "could not create ") ||
+		strings.Contains(msg, "could not truncate ")
+}
+
 func isPeerGoneError(err error) bool {
 	if err == nil {
 		return false
@@ -308,6 +319,11 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 
 				if ctx.Err() != nil {
 					return ctx.Err()
+				}
+
+				// A local filesystem failure will not heal by reconnecting.
+				if isLocalWriteError(recvErr) {
+					return fmt.Errorf("receive failed: %w", recvErr)
 				}
 
 				partnerCount := 0
