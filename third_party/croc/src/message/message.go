@@ -72,7 +72,10 @@ func Decode(key []byte, b []byte) (m Message, err error) {
 			return
 		}
 	}
-	b = compress.Decompress(b)
+	b, err = compress.DecompressLimited(b, 64<<20)
+	if err != nil {
+		return
+	}
 	err = json.Unmarshal(b, &m)
 	if err == nil {
 		if key != nil {

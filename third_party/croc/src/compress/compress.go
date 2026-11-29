@@ -3,6 +3,7 @@ package compress
 import (
 	"bytes"
 	"compress/flate"
+	"fmt"
 	"io"
 
 	log "github.com/linksocks/linktransfer/third_party/croc/src/log"
@@ -28,6 +29,23 @@ func Decompress(src []byte) []byte {
 	deCompressedData := new(bytes.Buffer)
 	decompress(compressedData, deCompressedData)
 	return deCompressedData.Bytes()
+}
+
+// DecompressLimited rejects malformed streams and bounds their expanded size.
+func DecompressLimited(src []byte, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("invalid decompression limit")
+	}
+	r := flate.NewReader(bytes.NewReader(src))
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("decompress data: %w", err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("decompressed data exceeds %d bytes", limit)
+	}
+	return data, nil
 }
 
 // compress uses flate to compress a byte slice to a corresponding level

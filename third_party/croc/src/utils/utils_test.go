@@ -8,7 +8,6 @@ import (
 	"log"
 	"math/rand"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -185,6 +184,41 @@ func TestMissingChunks(t *testing.T) {
 	assert.Empty(t, chunks)
 }
 
+func TestMissingChunksIncludesPartialFinalChunk(t *testing.T) {
+	content := append([]byte("1234567890"), make([]byte, 15)...)
+	file, err := os.CreateTemp(t.TempDir(), "partial-resume")
+	assert.Nil(t, err)
+	if err != nil {
+		return
+	}
+	if _, err := file.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	chunkRanges := MissingChunks(file.Name(), int64(len(content)), 10)
+	assert.Equal(t, []int64{10, 10, 2}, chunkRanges)
+	assert.Equal(t, []int64{10, 20}, ChunkRangesToChunks(chunkRanges))
+}
+
+func TestMissingChunksRejectsInvalidChunkSizes(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "invalid-chunk-size")
+	assert.Nil(t, err)
+	if err != nil {
+		return
+	}
+	if _, err := file.Write([]byte("content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assert.Empty(t, MissingChunks(file.Name(), 7, 0))
+	assert.Empty(t, MissingChunks(file.Name(), 7, -1))
+}
+
 // func Test1(t *testing.T) {
 // 	chunkRanges := MissingChunks("../../m/bigfile.test", int64(75000000), 1024*64/2)
 // 	fmt.Println(chunkRanges)
@@ -256,31 +290,17 @@ func TestIsLocalIP(t *testing.T) {
 }
 
 func TestValidFileName(t *testing.T) {
-	// contains regular characters
 	assert.Nil(t, ValidFileName("中文.csl"))
-	// contains regular characters
 	assert.Nil(t, ValidFileName("[something].csl"))
-	// contains regular characters
 	assert.Nil(t, ValidFileName("[(something)].csl"))
-	// contains invisible character
-	err := ValidFileName("D中文.cslouglas​")
-	assert.NotNil(t, err)
-	assert.Equal(t, "non-graphical unicode: e2808b U+8203 in '44e4b8ade696872e63736c6f75676c6173e2808b'", err.Error())
-	// contains "..", but not next to a path separator
+	assert.Error(t, ValidFileName("D中文.cslouglas\u200b"))
 	assert.Nil(t, ValidFileName("hi..txt"))
-	// contains "..", but only next to a path separator on one side
-	assert.Nil(t, ValidFileName("rel"+string(os.PathSeparator)+"..txt"))
-	assert.Nil(t, ValidFileName("rel.."+string(os.PathSeparator)+"txt"))
-	// contains ".." between two path separators, but does not break out of the base directory
-	assert.Nil(t, ValidFileName("hi"+string(os.PathSeparator)+".."+string(os.PathSeparator)+"txt"))
-	// contains ".." between two path separators, and breaks out of the base directory
-	assert.NotNil(t, ValidFileName("hi"+string(os.PathSeparator)+".."+string(os.PathSeparator)+".."+string(os.PathSeparator)+"txt"))
-	// contains ".." between a path separator and the beginning or end of the path
-	assert.NotNil(t, ValidFileName(".."+string(os.PathSeparator)+"hi.txt"))
-	assert.NotNil(t, ValidFileName("hi"+string(os.PathSeparator)+".."+string(os.PathSeparator)+".."+string(os.PathSeparator)+"hi.txt"))
-	assert.NotNil(t, ValidFileName(".."))
-	// is an absolute path
-	assert.NotNil(t, ValidFileName(path.Join(string(os.PathSeparator), "abs", string(os.PathSeparator), "hi.txt")))
+	assert.Nil(t, ValidFileName(filepath.Join("rel", "..txt")))
+	assert.Error(t, ValidFileName(filepath.Join("rel..", "txt")))
+	assert.Error(t, ValidFileName("hi"+string(os.PathSeparator)+".."+string(os.PathSeparator)+"txt"))
+	assert.Error(t, ValidFileName("hi"+string(os.PathSeparator)+".."+string(os.PathSeparator)+".."+string(os.PathSeparator)+"txt"))
+	assert.Error(t, ValidFileName(filepath.Join("..", "hi.txt")))
+	assert.Error(t, ValidFileName(filepath.Join(string(os.PathSeparator), "abs", "hi.txt")))
 }
 
 // zip

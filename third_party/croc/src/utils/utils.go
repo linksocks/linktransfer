@@ -9,9 +9,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -71,10 +71,30 @@ func Exists(name string) bool {
 
 // GetInput returns the input with a given prompt
 func GetInput(prompt string) string {
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Fprintf(os.Stderr, "%s", prompt)
-	text, _ := reader.ReadString('\n')
-	return strings.TrimSpace(text)
+	text, _ := ReadInput(prompt)
+	return text
+}
+
+// ReadInput reads one line without consuming subsequent prompt responses.
+func ReadInput(prompt string) (string, error) {
+	fmt.Fprint(os.Stderr, prompt)
+	var text strings.Builder
+	var b [1]byte
+	for {
+		n, err := os.Stdin.Read(b[:])
+		if n > 0 {
+			if b[0] == '\n' {
+				return strings.TrimSpace(text.String()), nil
+			}
+			text.WriteByte(b[0])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && text.Len() > 0 {
+				return strings.TrimSpace(text.String()), nil
+			}
+			return strings.TrimSpace(text.String()), err
+		}
+	}
 }
 
 // HashFile returns the hash of a file or, in case of a symlink, the
@@ -320,21 +340,22 @@ func ByteCountDecimal(b int64) string {
 }
 
 // MissingChunks returns the positions of missing chunks.
-// If file doesn't exist, it returns an empty chunk list (all chunks).
-// If the file size is not the same as requested, it returns an empty chunk list (all chunks).
+// If the file doesn't exist or its size differs from fsize, it returns an empty chunk list.
 func MissingChunks(fname string, fsize int64, chunkSize int) (chunkRanges []int64) {
+	if fsize < 0 || chunkSize <= 0 {
+		return nil
+	}
 	f, err := os.Open(fname)
 	if err != nil {
-		return
+		return nil
 	}
 	defer f.Close()
 
-	fstat, err := os.Stat(fname)
+	fstat, err := f.Stat()
 	if err != nil || fstat.Size() != fsize {
-		return
+		return nil
 	}
 
-	// Show progress bar for large files (> 10MB)
 	var bar *progressbar.ProgressBar
 	showProgress := fsize > 10*1024*1024
 	if showProgress {
@@ -352,48 +373,54 @@ func MissingChunks(fname string, fsize int64, chunkSize int) (chunkRanges []int6
 		)
 	}
 
-	emptyBuffer := make([]byte, chunkSize)
-	chunkNum := 0
-	chunks := make([]int64, int64(math.Ceil(float64(fsize)/float64(chunkSize))))
-	var currentLocation int64
-	for {
-		buffer := make([]byte, chunkSize)
-		bytesread, err := f.Read(buffer)
-		if err != nil {
-			break
+	buffer := make([]byte, chunkSize)
+	zeroBuffer := make([]byte, chunkSize)
+	zeroOffsets := make([]int64, 0)
+	for offset := int64(0); offset < fsize; offset += int64(chunkSize) {
+		length := chunkSize
+		if remaining := fsize - offset; remaining < int64(length) {
+			length = int(remaining)
 		}
-		if bytes.Equal(buffer[:bytesread], emptyBuffer[:bytesread]) {
-			chunks[chunkNum] = currentLocation
-			chunkNum++
+		n, readErr := f.ReadAt(buffer[:length], offset)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if bar != nil {
+				bar.Finish()
+			}
+			return nil
 		}
-		currentLocation += int64(bytesread)
-		if showProgress && bar != nil {
-			bar.Add(bytesread)
+		if n != length {
+			if bar != nil {
+				bar.Finish()
+			}
+			return nil
+		}
+		if bytes.Equal(buffer[:length], zeroBuffer[:length]) {
+			zeroOffsets = append(zeroOffsets, offset)
+		}
+		if bar != nil {
+			bar.Add(n)
 		}
 	}
-	if showProgress && bar != nil {
+	if bar != nil {
 		bar.Finish()
 	}
-	if chunkNum == 0 {
-		chunkRanges = []int64{}
-	} else {
-		chunks = chunks[:chunkNum]
-		chunkRanges = []int64{int64(chunkSize), chunks[0]}
-		curCount := 0
-		for i, chunk := range chunks {
-			if i == 0 {
-				continue
-			}
-			curCount++
-			if chunk-chunks[i-1] > int64(chunkSize) {
-				chunkRanges = append(chunkRanges, int64(curCount))
-				chunkRanges = append(chunkRanges, chunk)
-				curCount = 0
-			}
-		}
-		chunkRanges = append(chunkRanges, int64(curCount+1))
+
+	if len(zeroOffsets) == 0 {
+		return []int64{}
 	}
-	return
+
+	chunkRanges = []int64{int64(chunkSize), zeroOffsets[0]}
+	runCount := int64(1)
+	for i := 1; i < len(zeroOffsets); i++ {
+		if zeroOffsets[i] == zeroOffsets[i-1]+int64(chunkSize) {
+			runCount++
+			continue
+		}
+		chunkRanges = append(chunkRanges, runCount, zeroOffsets[i])
+		runCount = 1
+	}
+	chunkRanges = append(chunkRanges, runCount)
+	return chunkRanges
 }
 
 // ChunkRangesToChunks converts chunk ranges to list
@@ -499,145 +526,171 @@ func IsLocalIP(ipaddress string) bool {
 	return false
 }
 
-func ZipDirectory(destination string, source string) (err error) {
-	if _, err = os.Stat(destination); err == nil {
-		log.Errorf("%s file already exists!\n", destination)
-		return fmt.Errorf("file already exists: %s", destination)
+func ZipDirectory(destination, source string) error {
+	archiveRoot := strings.TrimSuffix(filepath.Base(destination), ".zip")
+	return ZipDirectoryFiltered(destination, source, archiveRoot, nil)
+}
+
+func ZipDirectoryFiltered(destination, source, archiveRoot string, shouldSkip func(string, os.FileInfo) bool) error {
+	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to create zip file: %w", err)
+	}
+	return ZipDirectoryToFile(file, source, archiveRoot, shouldSkip)
+}
+
+func ZipDirectoryToFile(file *os.File, source, archiveRoot string, shouldSkip func(string, os.FileInfo) bool) (err error) {
+	if file == nil {
+		return fmt.Errorf("zip destination file is nil")
+	}
+	destination := file.Name()
+	defer func() {
+		err = errors.Join(err, file.Close())
+		if err != nil {
+			_ = os.Remove(destination)
+		}
+	}()
+
+	if err := file.Truncate(0); err != nil {
+		return fmt.Errorf("truncate zip file: %w", err)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek zip file: %w", err)
+	}
+	destinationAbs, err := filepath.Abs(destination)
+	if err != nil {
+		return fmt.Errorf("resolve zip destination: %w", err)
 	}
 
-	// Check if source directory exists
-	if _, err := os.Stat(source); os.IsNotExist(err) {
-		log.Errorf("Source directory does not exist: %s", source)
-		return fmt.Errorf("source directory does not exist: %s", source)
+	rootInfo, err := os.Lstat(source)
+	if err != nil {
+		return fmt.Errorf("inspect source directory: %w", err)
+	}
+	if !rootInfo.IsDir() {
+		return fmt.Errorf("source is not a directory: %s", source)
+	}
+	if err := ValidFileName(archiveRoot); err != nil {
+		return fmt.Errorf("invalid archive root %q: %w", archiveRoot, err)
+	}
+	if HasPathComponent(archiveRoot, ".ssh") {
+		return fmt.Errorf("archive root %q contains a restricted .ssh directory", archiveRoot)
 	}
 
 	fmt.Fprintf(os.Stderr, "Zipping %s to %s\n", source, destination)
-	file, err := os.Create(destination)
-	if err != nil {
-		log.Error(err)
-		return fmt.Errorf("failed to create zip file: %w", err)
-	}
-	defer file.Close()
 	writer := zip.NewWriter(file)
-	// no compression because croc does its compression on the fly
+	defer func() {
+		err = errors.Join(err, writer.Close())
+	}()
 	writer.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
 		return flate.NewWriter(out, flate.NoCompression)
 	})
-	defer writer.Close()
 
-	// Get base name for zip structure
-	baseName := strings.TrimSuffix(filepath.Base(destination), ".zip")
-
-	// First pass: add the root directory with its modification time
-	rootInfo, err := os.Stat(source)
-	if err == nil && rootInfo.IsDir() {
-		header, err := zip.FileInfoHeader(rootInfo)
-		if err != nil {
-			log.Error(err)
-		} else {
-			header.Name = baseName + "/" // Trailing slash indicates directory
-			header.Method = zip.Store
-			header.Modified = rootInfo.ModTime()
-
-			_, err = writer.CreateHeader(header)
-			if err != nil {
-				log.Error(err)
-			} else {
-				fmt.Fprintf(os.Stderr, "\r\033[2K")
-				fmt.Fprintf(os.Stderr, "\rAdding %s", baseName+"/")
-			}
-		}
+	rootHeader, err := zip.FileInfoHeader(rootInfo)
+	if err != nil {
+		return fmt.Errorf("create archive root header: %w", err)
+	}
+	rootHeader.Name = filepath.ToSlash(archiveRoot) + "/"
+	rootHeader.Method = zip.Store
+	rootHeader.Modified = rootInfo.ModTime()
+	if _, err := writer.CreateHeader(rootHeader); err != nil {
+		return fmt.Errorf("write archive root: %w", err)
 	}
 
-	// Second pass: add all other directories and files
-	err = filepath.Walk(source, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(source, func(pathName string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if pathName == source {
+			return nil
+		}
+		absolutePath, err := filepath.Abs(pathName)
 		if err != nil {
-			log.Error(err)
+			return err
+		}
+		if absolutePath == destinationAbs {
+			return nil
+		}
+		if shouldSkip != nil && shouldSkip(pathName, info) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 
-		// Skip root directory (we already added it)
-		if path == source {
-			return nil
-		}
-
-		// Calculate relative path from source directory
-		relPath, err := filepath.Rel(source, path)
+		relativePath, err := filepath.Rel(source, pathName)
 		if err != nil {
-			log.Error(err)
-			return nil
+			return err
+		}
+		archivePath := filepath.ToSlash(filepath.Join(archiveRoot, relativePath))
+		if HasParentPathComponent(archivePath) || HasPathComponent(archivePath, ".ssh") {
+			return fmt.Errorf("restricted archive path: %q", archivePath)
+		}
+		if err := ValidFileName(archivePath); err != nil {
+			return fmt.Errorf("invalid archive path %q: %w", archivePath, err)
 		}
 
-		// Create zip path with base name structure
-		zipPath := filepath.Join(baseName, relPath)
-		zipPath = filepath.ToSlash(zipPath)
-
+		header, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return fmt.Errorf("create archive header for %s: %w", pathName, err)
+		}
+		header.SetModTime(info.ModTime())
 		if info.IsDir() {
-			// Add directory entry to zip with original modification time
-			header, err := zip.FileInfoHeader(info)
-			if err != nil {
-				log.Error(err)
-				return nil
-			}
-			header.Name = zipPath + "/" // Trailing slash indicates directory
+			header.Name = archivePath + "/"
 			header.Method = zip.Store
-			// Preserve the original modification time
-			header.Modified = info.ModTime()
-
-			_, err = writer.CreateHeader(header)
-			if err != nil {
-				log.Error(err)
-				return nil
+			if _, err := writer.CreateHeader(header); err != nil {
+				return fmt.Errorf("write archive directory %s: %w", archivePath, err)
 			}
-
-			fmt.Fprintf(os.Stderr, "\r\033[2K")
-			fmt.Fprintf(os.Stderr, "\rAdding %s", zipPath+"/")
 			return nil
 		}
-
-		if info.Mode().IsRegular() {
-			f1, err := os.Open(path)
-			if err != nil {
-				log.Error(err)
-				return nil
-			}
-			defer f1.Close()
-
-			// Create file header with modified time
-			header, err := zip.FileInfoHeader(info)
-			if err != nil {
-				log.Error(err)
-				return nil
-			}
-			header.Name = zipPath
-			header.Method = zip.Deflate
-
-			w1, err := writer.CreateHeader(header)
-			if err != nil {
-				log.Error(err)
-				return nil
-			}
-
-			if _, err := io.Copy(w1, f1); err != nil {
-				log.Error(err)
-				return nil
-			}
-
-			fmt.Fprintf(os.Stderr, "\r\033[2K")
-			fmt.Fprintf(os.Stderr, "\rAdding %s", zipPath)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unsupported file type in zip source: %s", pathName)
 		}
+
+		header.Name = archivePath
+		header.Method = zip.Deflate
+		entry, err := writer.CreateHeader(header)
+		if err != nil {
+			return fmt.Errorf("create archive entry for %s: %w", pathName, err)
+		}
+		sourceFile, err := os.Open(pathName)
+		if err != nil {
+			return fmt.Errorf("open source file %s: %w", pathName, err)
+		}
+		written, copyErr := io.Copy(entry, sourceFile)
+		closeErr := sourceFile.Close()
+		if copyErr != nil {
+			return errors.Join(fmt.Errorf("copy %s into archive: %w", pathName, copyErr), closeErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close source file %s: %w", pathName, closeErr)
+		}
+		if written != info.Size() {
+			return fmt.Errorf("source file changed while archiving: %s", pathName)
+		}
+		fmt.Fprintf(os.Stderr, "\r\033[2K")
+		fmt.Fprintf(os.Stderr, "\rAdding %s", archivePath)
 		return nil
 	})
-
 	if err != nil {
-		log.Error(err)
 		return fmt.Errorf("error during directory walk: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "\n")
 	return nil
 }
+func UnzipDirectory(destination string, source string, overwrite ...bool) error {
+	return UnzipDirectoryWithOutput(destination, source, os.Stderr, overwrite...)
+}
 
-func UnzipDirectory(destination string, source string) error {
+func UnzipDirectoryWithOutput(destination, source string, output io.Writer, overwrite ...bool) error {
+	overwriteExisting := len(overwrite) > 0 && overwrite[0]
+	if err := os.MkdirAll(destination, os.ModePerm); err != nil {
+		return fmt.Errorf("failed to create extraction directory: %w", err)
+	}
+	root, err := os.OpenRoot(destination)
+	if err != nil {
+		return fmt.Errorf("failed to open extraction directory: %w", err)
+	}
+	defer root.Close()
 	archive, err := zip.OpenReader(source)
 	if err != nil {
 		log.Error(err)
@@ -645,123 +698,192 @@ func UnzipDirectory(destination string, source string) error {
 	}
 	defer archive.Close()
 
-	// Store modification times for all files and directories
+	entryPaths := make([]string, len(archive.File))
+	for i, file := range archive.File {
+		entryPath := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(file.Name, "\\", "/")))
+		if HasParentPathComponent(file.Name) || !filepath.IsLocal(entryPath) || (entryPath == "." && !file.FileInfo().IsDir()) {
+			return fmt.Errorf("invalid archive path %q", file.Name)
+		}
+		if err := ValidFileName(entryPath); err != nil {
+			return fmt.Errorf("invalid archive path %q: %w", file.Name, err)
+		}
+		if HasPathComponent(entryPath, ".ssh") {
+			return fmt.Errorf("archive path %q contains a restricted .ssh directory", file.Name)
+		}
+		if !file.FileInfo().IsDir() && !file.Mode().IsRegular() {
+			return fmt.Errorf("unsupported archive entry type for %q", file.Name)
+		}
+		entryPaths[i] = entryPath
+	}
+
 	modTimes := make(map[string]time.Time)
+	var extractionErrors []error
+	for i, file := range archive.File {
+		entryPath := entryPaths[i]
+		fmt.Fprintf(output, "\r\033[2K")
+		fmt.Fprintf(output, "\rUnzipping file %s", filepath.Join(destination, entryPath))
 
-	// First pass: extract all files and directories, store modification times
-	for _, f := range archive.File {
-		filePath := filepath.Join(destination, f.Name)
-		fmt.Fprintf(os.Stderr, "\r\033[2K")
-		fmt.Fprintf(os.Stderr, "\rUnzipping file %s", filePath)
-
-		// Issue #593 conceal path traversal vulnerability
-		// make sure the filepath does not have ".."
-		filePath = filepath.Clean(filePath)
-		if strings.Contains(filePath, "..") {
-			log.Errorf("Invalid file path %s\n", filePath)
-			continue
-		}
-
-		// Store modification time for this entry (BOTH files and directories)
-		modifiedTime := f.Modified
+		modifiedTime := file.Modified
 		if modifiedTime.IsZero() {
-			modifiedTime = f.FileHeader.Modified
+			modifiedTime = file.FileHeader.Modified
 		}
-		if !modifiedTime.IsZero() {
-			modTimes[filePath] = modifiedTime
-		}
-
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(filePath, os.ModePerm); err != nil {
-				log.Error(err)
+		if file.FileInfo().IsDir() {
+			if err := root.MkdirAll(entryPath, os.ModePerm); err != nil {
+				extractionErrors = append(extractionErrors, fmt.Errorf("create directory %s: %w", entryPath, err))
+				continue
+			}
+			if !modifiedTime.IsZero() {
+				modTimes[entryPath] = modifiedTime
 			}
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
-			log.Error(err)
-			continue
-		}
-
-		// check if file exists
-		if _, err := os.Stat(filePath); err == nil {
-			prompt := fmt.Sprintf("\nOverwrite '%s'? (y/N) ", filePath)
-			choice := strings.ToLower(GetInput(prompt))
-			if choice != "y" && choice != "yes" {
-				fmt.Fprintf(os.Stderr, "Skipping '%s'\n", filePath)
+		parent := filepath.Dir(entryPath)
+		if parent != "." {
+			if err := root.MkdirAll(parent, os.ModePerm); err != nil {
+				extractionErrors = append(extractionErrors, fmt.Errorf("create directory %s: %w", parent, err))
 				continue
 			}
 		}
 
-		dstFile, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-		if err != nil {
-			log.Error(err)
+		if _, err := root.Lstat(entryPath); err == nil {
+			if !overwriteExisting {
+				prompt := fmt.Sprintf("\nOverwrite '%s'? (y/N) ", filepath.Join(destination, entryPath))
+				choice := strings.ToLower(GetInput(prompt))
+				if choice != "y" && choice != "yes" {
+					fmt.Fprintf(output, "Skipping '%s'\n", filepath.Join(destination, entryPath))
+					continue
+				}
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			extractionErrors = append(extractionErrors, fmt.Errorf("inspect path %s: %w", entryPath, err))
 			continue
 		}
 
-		fileInArchive, err := f.Open()
-		if err != nil {
-			log.Error(err)
-			dstFile.Close()
+		var suffix [16]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			extractionErrors = append(extractionErrors, fmt.Errorf("create temporary name: %w", err))
 			continue
 		}
-
-		if _, err := io.Copy(dstFile, fileInArchive); err != nil {
-			log.Error(err)
+		tempPath := filepath.Join(parent, ".lt-extract-"+hex.EncodeToString(suffix[:]))
+		dstFile, err := root.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, file.Mode().Perm())
+		if err != nil {
+			extractionErrors = append(extractionErrors, fmt.Errorf("create file %s: %w", entryPath, err))
+			continue
 		}
-
-		dstFile.Close()
-		fileInArchive.Close()
-	}
-
-	// Second pass: restore modification times for ALL files and directories
-	for path, modTime := range modTimes {
-		if err := os.Chtimes(path, modTime, modTime); err != nil {
-			log.Errorf("Failed to set modification time for %s: %v", path, err)
-		} else {
-			fi, err := os.Lstat(path)
-			if err != nil ||
-				!modTime.UTC().Equal(fi.ModTime().UTC()) {
-				log.Errorf("Failed to set modification time for %s: %v", path, err)
-				fmt.Fprintf(os.Stderr, "Failed to set modification time %s %v: %v\n", path, modTime, err)
+		fileInArchive, err := file.Open()
+		if err != nil {
+			closeErr := dstFile.Close()
+			removeErr := removeIncompleteArchiveFile(root, tempPath)
+			extractionErrors = append(extractionErrors, errors.Join(
+				fmt.Errorf("open archive entry %s: %w", entryPath, err),
+				wrapArchiveEntryError("close file", entryPath, closeErr),
+				wrapArchiveEntryError("remove incomplete file", entryPath, removeErr),
+			))
+			continue
+		}
+		_, copyErr := io.Copy(dstFile, fileInArchive)
+		closeErr := dstFile.Close()
+		archiveCloseErr := fileInArchive.Close()
+		if copyErr != nil || closeErr != nil || archiveCloseErr != nil {
+			removeErr := removeIncompleteArchiveFile(root, tempPath)
+			extractionErrors = append(extractionErrors, errors.Join(
+				wrapArchiveEntryError("write file", entryPath, copyErr),
+				wrapArchiveEntryError("close file", entryPath, closeErr),
+				wrapArchiveEntryError("close archive entry", entryPath, archiveCloseErr),
+				wrapArchiveEntryError("remove incomplete file", entryPath, removeErr),
+			))
+			continue
+		}
+		if !modifiedTime.IsZero() {
+			if err := root.Chtimes(tempPath, modifiedTime, modifiedTime); err != nil {
+				extractionErrors = append(extractionErrors, errors.Join(fmt.Errorf("set modification time for %s: %w", entryPath, err), removeIncompleteArchiveFile(root, tempPath)))
+				continue
 			}
 		}
+		if err := root.Rename(tempPath, entryPath); err != nil {
+			extractionErrors = append(extractionErrors, errors.Join(fmt.Errorf("replace file %s: %w", entryPath, err), removeIncompleteArchiveFile(root, tempPath)))
+			continue
+		}
 	}
 
-	fmt.Fprintf(os.Stderr, "\n")
+	for entryPath, modTime := range modTimes {
+		if err := root.Chtimes(entryPath, modTime, modTime); err != nil {
+			extractionErrors = append(extractionErrors, fmt.Errorf("set modification time for %s: %w", entryPath, err))
+		}
+	}
+
+	fmt.Fprintf(output, "\n")
+	return errors.Join(extractionErrors...)
+}
+
+func removeIncompleteArchiveFile(root *os.Root, path string) error {
+	if err := root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
-// ValidFileName checks if a filename is valid
-// by making sure it has no invisible characters
-func ValidFileName(fname string) (err error) {
-	// make sure it doesn't contain unicode or invisible characters
-	for _, r := range fname {
-		if !unicode.IsGraphic(r) {
-			err = fmt.Errorf("non-graphical unicode: %x U+%d in '%x'", string(r), r, fname)
-			return
+func wrapArchiveEntryError(operation, path string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s %s: %w", operation, path, err)
+}
+
+func HasPathComponent(name, target string) bool {
+	normalized := strings.ReplaceAll(name, "\\", "/")
+	for _, component := range strings.Split(normalized, "/") {
+		if strings.EqualFold(component, target) {
+			return true
 		}
-		if !unicode.IsPrint(r) {
-			err = fmt.Errorf("non-printable unicode: %x U+%d in '%x'", string(r), r, fname)
-			return
+	}
+	return false
+}
+
+func HasParentPathComponent(name string) bool {
+	normalized := strings.ReplaceAll(name, "\\", "/")
+	for _, component := range strings.Split(normalized, "/") {
+		if component == ".." {
+			return true
 		}
 	}
-	// make sure basename does not include path separators
-	_, basename := filepath.Split(fname)
-	if strings.Contains(basename, string(os.PathSeparator)) {
-		err = fmt.Errorf("basename cannot contain path separators: '%s'", basename)
-		return
+	return false
+}
+
+// ValidFileName checks path components for characters and names that cannot be
+// represented safely on supported operating systems.
+func ValidFileName(fname string) error {
+	normalized := strings.ReplaceAll(fname, "\\", "/")
+	localPath := filepath.FromSlash(normalized)
+	if filepath.IsAbs(localPath) || !filepath.IsLocal(localPath) || HasParentPathComponent(normalized) {
+		return fmt.Errorf("filename must be a local relative path: %q", fname)
 	}
-	// make sure the filename is not an absolute path
-	if filepath.IsAbs(fname) {
-		err = fmt.Errorf("filename cannot be an absolute path: '%s'", fname)
-		return
+	if strings.ContainsAny(normalized, `<>:"|?*`) {
+		return fmt.Errorf("filename contains characters unsupported on Windows: %q", fname)
 	}
-	if !filepath.IsLocal(fname) {
-		err = fmt.Errorf("filename must be a local path: '%s'", fname)
-		return
+	for _, component := range strings.Split(normalized, "/") {
+		if component == "" || component == "." {
+			continue
+		}
+		if strings.HasSuffix(component, ".") || strings.HasSuffix(component, " ") {
+			return fmt.Errorf("filename has a trailing dot or space: %q", fname)
+		}
+		for _, r := range component {
+			if !unicode.IsGraphic(r) || !unicode.IsPrint(r) {
+				return fmt.Errorf("filename contains a non-printable character: %q", fname)
+			}
+		}
+		stem := strings.ToUpper(strings.TrimRight(strings.SplitN(component, ".", 2)[0], " ."))
+		switch stem {
+		case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+			return fmt.Errorf("filename is reserved on Windows: %q", fname)
+		}
+		if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '1' && stem[3] <= '9' {
+			return fmt.Errorf("filename is reserved on Windows: %q", fname)
+		}
 	}
-	return
+	return nil
 }
 
 const crocRemovalFile = "croc-marked-files.txt"
