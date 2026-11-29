@@ -39,9 +39,34 @@ func isLocalWriteError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var fileErr *croc.FileOperationError
+	if errors.As(err, &fileErr) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "could not create ") ||
-		strings.Contains(msg, "could not truncate ")
+		strings.Contains(msg, "could not truncate ") ||
+		strings.Contains(msg, "could not write ") ||
+		strings.Contains(msg, "could not close ")
+}
+func isPermanentTransferError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isLocalWriteError(err) {
+		return true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, reason := range []string{"refusing files", "refused files", "password mismatch", "bad password", "message authentication failed", "unencrypted communication rejected", "invalid path detected", "invalid filename detected", "invalid empty folder path detected", "unsupported algorithm:", "file checksum does not match sender", "invalid data frame", "invalid data chunk range", "invalid file request", "conflicting output path"} {
+		if strings.Contains(msg, reason) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPeerGoneError(err error) bool {
@@ -212,14 +237,14 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 		Short: "Receive files or folders from another computer",
 		Long:  "Receive files or folders from another computer using a transfer code.\n\nUse --out to choose the destination and --overwrite to skip existing-file prompts.",
 		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 			status := func(format string, args ...any) {
 				if !quiet {
 					fmt.Fprintf(os.Stderr, format, args...)
 				}
 			}
-			if tunnel.Threads < 1 {
-				return fmt.Errorf("--threads must be at least 1")
+			if err := validateThreadCount(tunnel.Threads); err != nil {
+				return err
 			}
 			if len(args) == 1 {
 				code = strings.TrimSpace(args[0])
@@ -243,14 +268,25 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 			defer trt.close()
 			status("Tunnel ready, connecting to sender...\n")
 
-			ops := buildRecvOptions(code, tunnel.Threads, stdout, ask, quiet)
-
+			ops := buildRecvOptions(code, tunnel.Threads, stdout, yes, ask, quiet)
+			ops.ResumeState = &croc.ResumeState{}
 			if out != "" {
+				if err := os.MkdirAll(out, 0o755); err != nil {
+					return fmt.Errorf("create output directory: %w", err)
+				}
+				originalWD, err := os.Getwd()
+				if err != nil {
+					return fmt.Errorf("get working directory: %w", err)
+				}
 				if err := os.Chdir(out); err != nil {
 					return err
 				}
+				defer func() {
+					if err := os.Chdir(originalWD); err != nil {
+						runErr = errors.Join(runErr, fmt.Errorf("restore working directory: %w", err))
+					}
+				}()
 			}
-
 			// Connection setup has a bounded retry budget; an interrupted session waits for reconnection.
 			const maxConnectRetries = 3
 			var recvErr error
@@ -289,7 +325,7 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 				}
 
 				attemptCtx, cancelAttempt := context.WithCancel(ctx)
-				ops.Overwrite = overwrite || attempt > 0
+				configureRecvAttemptOptions(&ops, overwrite, connectedOnce)
 				client, err := croc.NewCtx(attemptCtx, ops)
 				if err != nil {
 					cancelAttempt()
@@ -322,7 +358,7 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 				}
 
 				// A local filesystem failure will not heal by reconnecting.
-				if isLocalWriteError(recvErr) {
+				if isPermanentTransferError(recvErr) {
 					return fmt.Errorf("receive failed: %w", recvErr)
 				}
 
@@ -374,7 +410,7 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 	cmd.Flags().StringVarP(&code, "code", "c", "", "Code phrase")
 	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "Overwrite existing files without prompting")
 	cmd.Flags().BoolVar(&stdout, "stdout", false, "Write received content to stdout instead of files")
-	cmd.Flags().BoolVar(&yes, "yes", false, "Automatically agree to all prompts")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Overwrite existing files and skip local --ask confirmation")
 	cmd.Flags().BoolVar(&ask, "ask", false, "Confirm the sender machine before receiving")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Disable all output")
 	addTunnelFlags(cmd, &tunnel)
@@ -382,7 +418,12 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 	return cmd
 }
 
-func buildRecvOptions(code string, threads int, stdout, ask, quiet bool) croc.Options {
+func configureRecvAttemptOptions(ops *croc.Options, overwrite, connectedOnce bool) {
+	ops.Overwrite = overwrite || ops.Overwrite
+	ops.AutoResume = connectedOnce
+}
+
+func buildRecvOptions(code string, threads int, stdout, yes, ask, quiet bool) croc.Options {
 	ops := croc.Options{IsSender: false}
 	applyCommonCrocOptions(&ops)
 	ops.SharedSecret = code
@@ -390,7 +431,8 @@ func buildRecvOptions(code string, threads int, stdout, ask, quiet bool) croc.Op
 	ops.RelayPorts = relayPortsFromCode(code, threads)
 	ops.RelayAddress = "localhost:" + ops.RelayPorts[0]
 	ops.NoPrompt = true
-	ops.Ask = ask
+	ops.Ask = ask && !yes
+	ops.Overwrite = yes
 	ops.Quiet = quiet
 	ops.Stdout = stdout
 	ops.SilenceInstructions = true

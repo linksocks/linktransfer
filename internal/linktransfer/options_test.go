@@ -51,8 +51,8 @@ func TestBuildSendOptionsAllFlags(t *testing.T) {
 	if !ops.NoPrompt {
 		t.Fatal("NoPrompt should be set with --yes")
 	}
-	if !ops.Ask {
-		t.Fatal("Ask should be set with --ask")
+	if ops.Ask {
+		t.Fatal("--yes should override --ask")
 	}
 	if !ops.Quiet {
 		t.Fatal("Quiet should be set with --quiet")
@@ -65,8 +65,15 @@ func TestBuildSendOptionsAllFlags(t *testing.T) {
 	}
 }
 
+func TestBuildSendOptionsAsk(t *testing.T) {
+	ops := buildSendOptions("test-code-123", "", false, false, false, false, true, false, nil, "")
+	if !ops.Ask {
+		t.Fatal("--ask should be set when --yes is not enabled")
+	}
+}
+
 func TestBuildRecvOptionsDefaults(t *testing.T) {
-	ops := buildRecvOptions("test-code-123", 4, false, false, false)
+	ops := buildRecvOptions("test-code-123", 4, false, false, false, false)
 
 	if ops.IsSender {
 		t.Fatal("receiver options should not set IsSender")
@@ -77,8 +84,8 @@ func TestBuildRecvOptionsDefaults(t *testing.T) {
 	if !ops.NoPrompt {
 		t.Fatal("recv should not prompt for acceptance by default")
 	}
-	if ops.Ask || ops.Quiet || ops.Stdout {
-		t.Fatal("ask/quiet/stdout should default to false")
+	if ops.Ask || ops.Overwrite || ops.Quiet || ops.Stdout {
+		t.Fatal("ask/overwrite/quiet/stdout should default to false")
 	}
 	if len(ops.RelayPorts) != 5 {
 		t.Fatalf("RelayPorts = %v, want 5 ports for 4 threads", ops.RelayPorts)
@@ -89,7 +96,7 @@ func TestBuildRecvOptionsDefaults(t *testing.T) {
 }
 
 func TestBuildRecvOptionsAllFlags(t *testing.T) {
-	ops := buildRecvOptions("test-code-123", 2, true, true, true)
+	ops := buildRecvOptions("test-code-123", 2, true, false, true, true)
 
 	if !ops.Stdout {
 		t.Fatal("Stdout should be set with --stdout")
@@ -105,6 +112,17 @@ func TestBuildRecvOptionsAllFlags(t *testing.T) {
 	}
 	if len(ops.RelayPorts) != 3 {
 		t.Fatalf("RelayPorts = %v, want 3 ports for 2 threads", ops.RelayPorts)
+	}
+}
+
+func TestBuildRecvOptionsYes(t *testing.T) {
+	ops := buildRecvOptions("test-code-123", 2, false, true, true, false)
+
+	if ops.Ask {
+		t.Fatal("--yes should disable the receiver's --ask confirmation")
+	}
+	if !ops.Overwrite {
+		t.Fatal("--yes should overwrite existing files")
 	}
 }
 

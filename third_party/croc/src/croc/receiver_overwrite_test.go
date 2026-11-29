@@ -1,15 +1,19 @@
 package croc
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/linksocks/linktransfer/third_party/croc/src/models"
 	"github.com/linksocks/linktransfer/third_party/croc/src/tcp"
 )
 
@@ -84,6 +88,34 @@ func sendAndReceive(t *testing.T, sender, receiver *Client, source string) (send
 	}()
 	wg.Wait()
 	return sendErr, recvErr
+}
+
+func TestCrocEmptyFolderPreservesExistingContentsWithOverwrite(t *testing.T) {
+	startPrivateRelay(t, "8405", "8406")
+	targetName := fmt.Sprintf("croc-empty-folder-%d", time.Now().UnixNano())
+	if err := os.Mkdir(targetName, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(targetName)
+	existing := filepath.Join(targetName, "keep.txt")
+	if err := os.WriteFile(existing, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), targetName)
+	if err := os.Mkdir(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sender, receiver := newOverwriteGuardPair(t, ctx, "8405", true)
+	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
+	if sendErr != nil || recvErr != nil {
+		t.Fatalf("transfer failed: send=%v recv=%v", sendErr, recvErr)
+	}
+	got, err := os.ReadFile(existing)
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("existing directory contents = %q, error = %v", got, err)
+	}
 }
 
 func TestCrocEmptyFileKeepsExistingWithoutPermission(t *testing.T) {
@@ -162,15 +194,93 @@ func TestCrocEmptyFileOverwritesWithFlag(t *testing.T) {
 	}
 }
 
+func TestCrocOverwriteReplacesEveryChunk(t *testing.T) {
+	startPrivateRelay(t, "8401", "8402")
+
+	targetName := fmt.Sprintf("croc-overwrite-chunks-%d.bin", time.Now().UnixNano())
+	defer os.Remove(targetName)
+
+	chunkSize := models.TCP_BUFFER_SIZE / 2
+	sourceData := bytes.Repeat([]byte("s"), chunkSize*2)
+	targetData := make([]byte, len(sourceData))
+	copy(targetData[chunkSize:], bytes.Repeat([]byte("o"), chunkSize))
+	source := filepath.Join(t.TempDir(), targetName)
+	if err := os.WriteFile(source, sourceData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetName, targetData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sender, receiver := newOverwriteGuardPair(t, ctx, "8401", true)
+	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
+	if sendErr != nil || recvErr != nil {
+		t.Fatalf("transfer failed: send=%v recv=%v", sendErr, recvErr)
+	}
+	actual, err := os.ReadFile(targetName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(actual, sourceData) {
+		t.Fatal("--overwrite left chunks from the existing file")
+	}
+}
+
+func TestCrocOverwriteDoesNotFollowExistingSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires platform privileges")
+	}
+	startPrivateRelay(t, "8403", "8404")
+
+	targetName := fmt.Sprintf("croc-overwrite-symlink-%d.txt", time.Now().UnixNano())
+	defer os.Remove(targetName)
+	outsidePath := filepath.Join(t.TempDir(), "protected.txt")
+	if err := os.WriteFile(outsidePath, []byte("protected"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsidePath, targetName); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	sourceData := []byte("replacement payload")
+	source := filepath.Join(t.TempDir(), targetName)
+	if err := os.WriteFile(source, sourceData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sender, receiver := newOverwriteGuardPair(t, ctx, "8403", true)
+	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
+	if sendErr != nil || recvErr != nil {
+		t.Fatalf("transfer failed: send=%v recv=%v", sendErr, recvErr)
+	}
+	actual, err := os.ReadFile(targetName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(actual, sourceData) {
+		t.Fatalf("received file = %q, want %q", actual, sourceData)
+	}
+	outsideContent, err := os.ReadFile(outsidePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(outsideContent) != "protected" {
+		t.Fatalf("outside symlink target was modified: %q", outsideContent)
+	}
+}
+
 func TestCrocReceiveLocalFileErrorReturns(t *testing.T) {
 	startPrivateRelay(t, "8395", "8396")
 
-	targetName := "croc-local-error-test.txt"
+	targetName := fmt.Sprintf("croc-local-error-test-%d.txt", time.Now().UnixNano())
 	if err := os.Mkdir(targetName, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(targetName)
-
 	source := filepath.Join(t.TempDir(), targetName)
 	if err := os.WriteFile(source, []byte("payload"), 0o644); err != nil {
 		t.Fatal(err)
@@ -180,44 +290,78 @@ func TestCrocReceiveLocalFileErrorReturns(t *testing.T) {
 	defer cancel()
 
 	sender, receiver := newOverwriteGuardPair(t, ctx, "8395", true)
+	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
 
-	filesInfo, emptyFolders, totalNumberFolders, errGet := GetFilesInfo([]string{source}, false, false, []string{})
-	if errGet != nil {
-		t.Fatalf("failed to get file info: %v", errGet)
+	var fileErr *FileOperationError
+	if !errors.As(recvErr, &fileErr) || fileErr.Operation != "create file" {
+		t.Fatalf("receive error = %v, want a typed local file creation error", recvErr)
+	}
+	if sendErr == nil || !strings.Contains(sendErr.Error(), "local file operation failed") {
+		t.Fatalf("send error = %v, want the receiver's local file error", sendErr)
+	}
+}
+
+func TestCrocReceiveWriteErrorReturns(t *testing.T) {
+	startPrivateRelay(t, "8397", "8398")
+	targetName := fmt.Sprintf("croc-write-error-test-%d.txt", time.Now().UnixNano())
+	defer os.Remove(targetName)
+
+	source := filepath.Join(t.TempDir(), targetName)
+	if err := os.WriteFile(source, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sender, receiver := newOverwriteGuardPair(t, ctx, "8397", true)
+	cause := errors.New("no space left on device")
+	receiver.fileOps.writeAt = func(*os.File, []byte, int64) (int, error) {
+		return 0, cause
 	}
 
-	var sendWg sync.WaitGroup
-	sendWg.Add(1)
-	go func() {
-		defer sendWg.Done()
-		_ = sender.Send(filesInfo, emptyFolders, totalNumberFolders)
-	}()
-
-	recvDone := make(chan error, 1)
-	go func() { recvDone <- receiver.Receive() }()
-
-	var recvErr error
-	select {
-	case recvErr = <-recvDone:
-	case <-time.After(20 * time.Second):
-		cancel()
-		sendWg.Wait()
-		t.Fatal("receiver did not return after the local file error")
+	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
+	var fileErr *FileOperationError
+	if !errors.As(recvErr, &fileErr) || fileErr.Operation != "write file" {
+		t.Fatalf("receive error = %v, want a typed local write error", recvErr)
 	}
-	cancel()
+	if !errors.Is(recvErr, cause) {
+		t.Fatalf("receive error = %v, want cause %v", recvErr, cause)
+	}
+	if sendErr == nil || !strings.Contains(sendErr.Error(), "local file operation failed") {
+		t.Fatalf("send error = %v, want the receiver's local file error", sendErr)
+	}
+}
 
-	sendDone := make(chan struct{})
-	go func() {
-		sendWg.Wait()
-		close(sendDone)
-	}()
-	select {
-	case <-sendDone:
-	case <-time.After(10 * time.Second):
-		t.Fatal("sender did not stop after the transfer was torn down")
+func TestCrocReceiveCloseErrorReturns(t *testing.T) {
+	startPrivateRelay(t, "8399", "8400")
+	targetName := fmt.Sprintf("croc-close-error-test-%d.txt", time.Now().UnixNano())
+	defer os.Remove(targetName)
+
+	source := filepath.Join(t.TempDir(), targetName)
+	if err := os.WriteFile(source, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sender, receiver := newOverwriteGuardPair(t, ctx, "8399", true)
+	cause := errors.New("flush failed")
+	receiver.fileOps.close = func(file *os.File) error {
+		if err := file.Close(); err != nil {
+			return err
+		}
+		return cause
 	}
 
-	if recvErr == nil || !strings.Contains(recvErr.Error(), "could not create") {
-		t.Fatalf("receive error = %v, want a local file creation error", recvErr)
+	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
+	var fileErr *FileOperationError
+	if !errors.As(recvErr, &fileErr) || fileErr.Operation != "close file" {
+		t.Fatalf("receive error = %v, want a typed local close error", recvErr)
+	}
+	if !errors.Is(recvErr, cause) {
+		t.Fatalf("receive error = %v, want cause %v", recvErr, cause)
+	}
+	if sendErr == nil || !strings.Contains(sendErr.Error(), "local file operation failed") {
+		t.Fatalf("send error = %v, want the receiver's local file error", sendErr)
 	}
 }

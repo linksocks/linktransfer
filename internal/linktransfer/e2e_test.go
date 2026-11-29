@@ -1,8 +1,9 @@
 package linktransfer
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/linksocks/linksocks/linksocks"
+	"github.com/linksocks/linktransfer/third_party/croc/src/models"
 )
 
 const e2eTunnelToken = "lt-e2e-tunnel"
@@ -55,6 +57,17 @@ type e2eResult struct {
 	recvErr error
 }
 
+func assertWorkingDirectory(t *testing.T, want string) {
+	t.Helper()
+	got, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("working directory = %q, want %q", got, want)
+	}
+}
+
 func runE2ETransfer(t *testing.T, wsURL, code string, sendArgs, recvArgs []string) e2eResult {
 	t.Helper()
 
@@ -62,11 +75,11 @@ func runE2ETransfer(t *testing.T, wsURL, code string, sendArgs, recvArgs []strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(t.TempDir()); err != nil {
+	workDir := t.TempDir()
+	if err := os.Chdir(workDir); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	t.Setenv("LINKSOCKS_TOKEN", e2eTunnelToken)
@@ -98,6 +111,7 @@ func runE2ETransfer(t *testing.T, wsURL, code string, sendArgs, recvArgs []strin
 		case <-time.After(time.Second):
 		}
 	}
+	assertWorkingDirectory(t, workDir)
 	return res
 }
 
@@ -169,9 +183,6 @@ func TestE2EFileTransfer(t *testing.T) {
 	mustWriteFile(t, srcFile, payload)
 
 	recvDir := filepath.Join(t.TempDir(), "out")
-	if err := os.MkdirAll(recvDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	res := runE2ETransfer(t, wsURL, code, []string{srcFile}, []string{"--out", recvDir})
 	if res.sendErr != nil || res.recvErr != nil {
@@ -184,6 +195,29 @@ func TestE2EFileTransfer(t *testing.T) {
 	}
 	if string(got) != payload {
 		t.Fatal("received content mismatch")
+	}
+}
+
+func TestE2EFileTransferMaxThreads(t *testing.T) {
+	wsURL := startLocalWSRelay(t)
+	code := newE2ECode()
+	src := filepath.Join(t.TempDir(), "payload.bin")
+	payload := make([]byte, models.TCP_BUFFER_SIZE/2*(maxThreads+1))
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recvDir := t.TempDir()
+	threads := fmt.Sprint(maxThreads)
+	res := runE2ETransfer(t, wsURL, code, []string{"--threads", threads, src}, []string{"--threads", threads, "--out", recvDir})
+	if res.sendErr != nil || res.recvErr != nil {
+		t.Fatalf("transfer failed: send=%v recv=%v", res.sendErr, res.recvErr)
+	}
+	got, err := os.ReadFile(filepath.Join(recvDir, "payload.bin"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("received content mismatch: %v", err)
 	}
 }
 
@@ -207,6 +241,29 @@ func TestE2EZipFolder(t *testing.T) {
 
 	assertRecvFile(t, recvDir, "a.txt", "aaa")
 	assertRecvFile(t, recvDir, "b.txt", "bbb")
+}
+
+func TestE2EZipHonorsExcludeAndGitIgnore(t *testing.T) {
+	wsURL := startLocalWSRelay(t)
+	code := newE2ECode()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	mustWriteFile(t, filepath.Join(dataDir, "keep.txt"), "keep")
+	mustWriteFile(t, filepath.Join(dataDir, "skip.log"), "skip")
+	mustWriteFile(t, filepath.Join(dataDir, "ignored.tmp"), "ignored")
+	mustWriteFile(t, filepath.Join(dataDir, ".gitignore"), "ignored.tmp\n")
+	recvDir := t.TempDir()
+
+	res := runE2ETransfer(t, wsURL, code, []string{"--zip", "--git", "--exclude", "skip.log", dataDir}, []string{"--out", recvDir})
+	if res.sendErr != nil || res.recvErr != nil {
+		t.Fatalf("zip transfer failed: send=%v recv=%v", res.sendErr, res.recvErr)
+	}
+	assertRecvFile(t, recvDir, "keep.txt", "keep")
+	if path := findFileOrEmpty(recvDir, "skip.log"); path != "" {
+		t.Fatalf("excluded file was transferred in zip: %s", path)
+	}
+	if path := findFileOrEmpty(recvDir, "ignored.tmp"); path != "" {
+		t.Fatalf("gitignored file was transferred in zip: %s", path)
+	}
 }
 
 func TestE2EExclude(t *testing.T) {
@@ -441,22 +498,21 @@ func TestE2ERecvStopsOnLocalFileError(t *testing.T) {
 	go func() { sendCh <- sendCmd.Execute() }()
 	time.Sleep(500 * time.Millisecond)
 
+	started := time.Now()
 	recvErr := recvCmd.Execute()
-	if recvErr == nil {
-		cancel()
-		t.Fatal("expected the receiver to report the local file error")
+	if !isLocalWriteError(recvErr) {
+		t.Fatalf("receive error = %v, want a typed local file error", recvErr)
 	}
-	if errors.Is(recvErr, context.DeadlineExceeded) || errors.Is(recvErr, context.Canceled) {
-		t.Fatalf("receiver waited for the context instead of reporting the local error: %v", recvErr)
-	}
-	if !strings.Contains(recvErr.Error(), "could not create") {
-		t.Fatalf("receive error = %v, want the local file creation error", recvErr)
+	if time.Since(started) > 10*time.Second {
+		t.Fatalf("receiver took too long to report the local file error: %s", time.Since(started))
 	}
 
-	cancel()
 	select {
-	case <-sendCh:
-	case <-time.After(15 * time.Second):
-		t.Fatal("sender did not stop after the receiver failed")
+	case sendErr := <-sendCh:
+		if !isRemoteLocalFileError(sendErr) {
+			t.Fatalf("send error = %v, want the receiver's local file error", sendErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sender kept waiting for a receiver after a local file failure")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linksocks/linksocks/linksocks"
+	"github.com/linksocks/linktransfer/third_party/croc/src/croc"
 )
 
 func TestIsPeerGoneError(t *testing.T) {
@@ -32,6 +33,36 @@ func TestIsPeerGoneError(t *testing.T) {
 				t.Fatalf("isPeerGoneError() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIsLocalWriteError(t *testing.T) {
+	cause := errors.New("disk is full")
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "typed write error", err: &croc.FileOperationError{Operation: "write file", Path: "/tmp/output", Err: cause}, want: true},
+		{name: "typed close error", err: &croc.FileOperationError{Operation: "close file", Path: "/tmp/output", Err: cause}, want: true},
+		{name: "legacy create error", err: errors.New("could not create output: permission denied"), want: true},
+		{name: "network error", err: errors.New("connection reset by peer"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isLocalWriteError(tt.err); got != tt.want {
+				t.Fatalf("isLocalWriteError() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsRemoteLocalFileError(t *testing.T) {
+	if !isRemoteLocalFileError(errors.New("peer error: local file operation failed: could not write file output: disk is full")) {
+		t.Fatal("remote local file error should be terminal")
+	}
+	if isRemoteLocalFileError(errors.New("peer error: receiver disconnected")) {
+		t.Fatal("peer disconnect should not be classified as a local file error")
 	}
 }
 
@@ -101,9 +132,9 @@ func TestRelayEgressAccessControl(t *testing.T) {
 		t.Fatal("relayEgressAccessControl() must configure a restriction")
 	}
 
-	// Same port layout as setupLocalRelay: control + threads+1 data ports.
+	// Same port layout as setupLocalRelay: control + one data port per thread.
 	base := relayBasePortFromCode("test-code", 4)
-	ports := relayPortsFromBase(base, 4+1)
+	ports := relayPortsFromBase(base, 4)
 	lo, _ := strconv.Atoi(ports[0])
 	hi, _ := strconv.Atoi(ports[len(ports)-1])
 
@@ -212,6 +243,24 @@ func TestReceiverTunnelWaitsForSender(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("startReceiverTunnel did not return after cancellation")
+	}
+}
+
+func TestConfigureRecvAttemptOptions(t *testing.T) {
+	var ops croc.Options
+	configureRecvAttemptOptions(&ops, false, false)
+	if ops.Overwrite || ops.AutoResume {
+		t.Fatal("first receive attempt should neither overwrite nor auto-resume")
+	}
+
+	configureRecvAttemptOptions(&ops, false, true)
+	if ops.Overwrite || !ops.AutoResume {
+		t.Fatal("reconnected receive attempt should auto-resume partial files")
+	}
+
+	configureRecvAttemptOptions(&ops, true, true)
+	if !ops.Overwrite || !ops.AutoResume {
+		t.Fatal("reconnect should retain overwrite authorization and allow verified resume")
 	}
 }
 

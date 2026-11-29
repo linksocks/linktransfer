@@ -16,6 +16,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func isRemoteLocalFileError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "local file operation failed:")
+}
+
 func newSendCmd(ctx context.Context) *cobra.Command {
 	var code string
 	var text string
@@ -45,8 +49,8 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 					fmt.Fprintf(os.Stderr, format, args...)
 				}
 			}
-			if tunnel.Threads < 1 {
-				return fmt.Errorf("--threads must be at least 1")
+			if err := validateThreadCount(tunnel.Threads); err != nil {
+				return err
 			}
 			if code == "" {
 				code = getRandomCode()
@@ -70,9 +74,16 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() {
+				for _, file := range filesInfo {
+					if file.TempFile {
+						_ = os.Remove(filepath.Join(file.FolderSource, file.Name))
+					}
+				}
+			}()
 
 			basePort := relayBasePortFromCode(code, tunnel.Threads)
-			relay, err := setupLocalRelay(ctx, basePort, tunnel.Threads+1, ops.RelayPassword)
+			relay, err := setupLocalRelay(ctx, basePort, tunnel.Threads, ops.RelayPassword)
 			if err != nil {
 				return fmt.Errorf("failed to start local relay: %w", err)
 			}
@@ -85,8 +96,11 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 			} else {
 				status("Connecting to %s ...\n", tunnel.URL)
 			}
-			trt, err := startSenderTunnel(ctx, tunnel, code, tokenFromCode(code))
+			trt, err := startSenderTunnel(relay.ctx, tunnel, code, tokenFromCode(code))
 			if err != nil {
+				if relayErr := relay.failureError(); relayErr != nil {
+					return fmt.Errorf("local relay stopped: %w", relayErr)
+				}
 				return err
 			}
 			defer trt.close()
@@ -101,6 +115,13 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 			waitingForReceiver := false
 			attempt := 0
 			for {
+				select {
+				case <-relay.failed:
+					return fmt.Errorf("local relay stopped: %w", relay.failureError())
+				case <-ctx.Done():
+					return ctx.Err()
+				default:
+				}
 				if attempt > 0 {
 					if connectedOnce {
 						if !waitingForReceiver {
@@ -121,10 +142,13 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 				default:
 				}
 
-				attemptCtx, cancelAttempt := context.WithCancel(ctx)
+				attemptCtx, cancelAttempt := context.WithCancel(relay.ctx)
 				client, err := croc.NewCtx(attemptCtx, ops)
 				if err != nil {
 					cancelAttempt()
+					if relayErr := relay.failureError(); relayErr != nil {
+						return fmt.Errorf("local relay stopped: %w", relayErr)
+					}
 					return err
 				}
 
@@ -139,6 +163,9 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 				case sendErr = <-done:
 				case peerErr := <-receiverDisconnect:
 					sendErr = waitForTransferAfterPeerDisconnect(done, peerErr, cancelAttempt)
+				case <-relay.failed:
+					cancelAttempt()
+					return fmt.Errorf("local relay stopped: %w", relay.failureError())
 				case <-ctx.Done():
 					cancelAttempt()
 					return ctx.Err()
@@ -152,6 +179,12 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 
 				if ctx.Err() != nil {
 					return ctx.Err()
+				}
+				if isRemoteLocalFileError(sendErr) {
+					return fmt.Errorf("receiver reported a local file operation failure: %w", sendErr)
+				}
+				if isPermanentTransferError(sendErr) {
+					return fmt.Errorf("send failed: %w", sendErr)
 				}
 
 				partnerCount := 0
@@ -171,6 +204,8 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 					delay = base + jitter
 				}
 				select {
+				case <-relay.failed:
+					return fmt.Errorf("local relay stopped: %w", relay.failureError())
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-time.After(delay):
@@ -233,7 +268,7 @@ func buildSendOptions(code, text string, zipFolder, noCompress, gitIgnore, yes, 
 	ops.Exclude = exclude
 	ops.ThrottleUpload = throttleUpload
 	ops.NoPrompt = yes
-	ops.Ask = ask
+	ops.Ask = ask && !yes
 	ops.Quiet = quiet
 	return ops
 }

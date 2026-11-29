@@ -4,6 +4,7 @@ package croc
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,7 +18,8 @@ import (
 type stop struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
-	stopChan          chan struct{} //peerdiscovery
+	cancelOnce        sync.Once
+	stopChan          chan struct{} // peer discovery
 	run               func(debugLevel string, host string, port string, password string, banner ...string) (err error)
 	hash              func(fname string, algorithm string, showProgress ...bool) (hash256 []byte, err error)
 	gui               bool
@@ -141,10 +143,11 @@ func (s *stop) ctxErr() error {
 // Cancel initiates interruption of my loops and goroutines
 func (s *stop) Cancel() {
 	log.Trace("croc Cancel")
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+	s.cancelOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+	})
 }
 
 // SendError tells the peer to interrupt their loops and goroutines
@@ -179,12 +182,41 @@ func (c *Client) closeConnections() {
 	}
 }
 
+func (c *Client) recordTransferError(err error) bool {
+	if err == nil || c.mutex == nil {
+		return false
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.transferErr != nil {
+		return false
+	}
+	c.transferErr = err
+	return true
+}
+
+func (c *Client) transferError() error {
+	if c.mutex == nil {
+		return nil
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.transferErr
+}
+
+func (c *Client) abortTransferWithError(err error) {
+	if !c.recordTransferError(err) {
+		return
+	}
+	c.abortTransfer("local file operation failed: %v", err)
+}
+
 func (c *Client) abortTransfer(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	if !c.Options.SilenceInstructions {
 		log.Error(msg)
 	}
-	c.SendErrorMessage(msg)
 	c.stop.Cancel()
+	c.SendErrorMessage(msg)
 	c.closeConnections()
 }

@@ -30,7 +30,15 @@ const (
 	// steal a relay port via EADDRINUSE.
 	relayPortMax   = 32000
 	defaultThreads = 4
+	maxThreads     = 32
 )
+
+func validateThreadCount(threads int) error {
+	if threads < 1 || threads > maxThreads {
+		return fmt.Errorf("--threads must be between 1 and %d", maxThreads)
+	}
+	return nil
+}
 
 type tunnelOptions struct {
 	URL        string
@@ -44,11 +52,11 @@ func tokenFromCode(code string) string {
 	return hex.EncodeToString(h[:16])
 }
 
-func relayBasePortFromCode(code string, numPorts int) int {
+func relayBasePortFromCode(code string, threads int) int {
 	h := sha256.Sum256([]byte("lt:relay:" + code))
 	v := binary.BigEndian.Uint32(h[:4])
 
-	totalPorts := numPorts + 1 // +1 for control port
+	totalPorts := threads + 1 // control port + one data port per thread
 	slots := (relayPortMax - relayPortMin + 1 - totalPorts) / totalPorts
 	if slots < 1 {
 		return relayPortMin
@@ -58,17 +66,16 @@ func relayBasePortFromCode(code string, numPorts int) int {
 }
 
 func relayPortsFromBase(basePort, numPorts int) []string {
-	ports := make([]string, 0, numPorts+1) // +1 for control port
+	ports := make([]string, 0, numPorts+1)
 	for i := 0; i <= numPorts; i++ {
 		ports = append(ports, strconv.Itoa(basePort+i))
 	}
 	return ports
 }
 
-func relayPortsFromCode(code string, numPorts int) []string {
-	return relayPortsFromBase(relayBasePortFromCode(code, numPorts), numPorts)
+func relayPortsFromCode(code string, threads int) []string {
+	return relayPortsFromBase(relayBasePortFromCode(code, threads), threads)
 }
-
 func newLinksocksLogger(debug bool) zerolog.Logger {
 	output := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339}
 	if !debug {
@@ -102,11 +109,16 @@ func applyDirectMode(opt *linksocks.ClientOption, raw string) error {
 // (receiver) side may only reach the local relay on loopback, never arbitrary
 // addresses or ports through the tunnel.
 func relayEgressAccessControl(code string, threads int) (*linksocks.AccessControl, error) {
-	// The sender opens threads+2 ports (control + threads+1 data), the same
-	// count setupLocalRelay starts for a code; receivers connect to any of
-	// them, so the allowed range must cover the full set.
+	return relayAccessControl(code, threads, threads)
+}
+
+func relayReceiverAccessControl(code string, threads int) (*linksocks.AccessControl, error) {
+	return relayEgressAccessControl(code, threads)
+}
+
+func relayAccessControl(code string, threads, dataPorts int) (*linksocks.AccessControl, error) {
 	base := relayBasePortFromCode(code, threads)
-	ports := relayPortsFromBase(base, threads+1)
+	ports := relayPortsFromBase(base, dataPorts)
 	lo, err := strconv.Atoi(ports[0])
 	if err != nil {
 		return nil, err
@@ -130,9 +142,33 @@ type tunnelRuntime struct {
 }
 
 type localRelayRuntime struct {
-	ports  []string
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ports       []string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	failed      chan struct{}
+	failureMu   sync.Mutex
+	failure     error
+	failureOnce sync.Once
+}
+
+func (r *localRelayRuntime) fail(err error) {
+	if err == nil {
+		return
+	}
+	r.failureOnce.Do(func() {
+		r.failureMu.Lock()
+		r.failure = err
+		r.failureMu.Unlock()
+		close(r.failed)
+		r.cancel()
+	})
+}
+
+func (r *localRelayRuntime) failureError() error {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	return r.failure
 }
 
 func (r *localRelayRuntime) close() {
@@ -142,7 +178,6 @@ func (r *localRelayRuntime) close() {
 	r.cancel()
 	r.wg.Wait()
 }
-
 func startSenderTunnel(ctx context.Context, t tunnelOptions, code, token string) (*tunnelRuntime, error) {
 	logger := newLinksocksLogger(t.Debug)
 
@@ -200,7 +235,7 @@ func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token strin
 
 	// Restrict the SOCKS5 entry to the relay ports only, so the connecting
 	// side cannot use the tunnel to reach non-croc destinations.
-	ac, err := relayEgressAccessControl(code, t.Threads)
+	ac, err := relayReceiverAccessControl(code, t.Threads)
 	if err != nil {
 		return nil, err
 	}
@@ -243,9 +278,13 @@ func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token strin
 		return nil, fmt.Errorf("no available SOCKS5 port in range %d-%d", socksBasePort, socksBasePort+socksMaxTries-1)
 	}
 
-	comm.Socks5Proxy = fmt.Sprintf("%s:%d", socksHost, socksPort)
+	proxyAddress := fmt.Sprintf("%s:%d", socksHost, socksPort)
+	comm.SetSocks5Proxy(proxyAddress)
 	return &tunnelRuntime{
-		close:        client.Close,
+		close: func() {
+			client.Close()
+			comm.ClearSocks5Proxy(proxyAddress)
+		},
 		partnerCount: client.GetPartnersCount,
 		disconnected: client.DisconnectedChan,
 	}, nil
@@ -253,54 +292,100 @@ func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token strin
 
 func setupLocalRelay(ctx context.Context, basePort, numPorts int, password string) (*localRelayRuntime, error) {
 	ports := relayPortsFromBase(basePort, numPorts)
-
+	listeners := make([]net.Listener, 0, len(ports))
+	lc := net.ListenConfig{}
 	for _, p := range ports {
-		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", p))
+		ln, err := lc.Listen(ctx, "tcp4", net.JoinHostPort("127.0.0.1", p))
 		if err != nil {
-			return nil, fmt.Errorf("port %s is not available on 127.0.0.1 (need %d consecutive ports starting at %d): %w", p, numPorts, basePort, err)
+			for _, reserved := range listeners {
+				_ = reserved.Close()
+			}
+			return nil, fmt.Errorf("port %s is not available on 127.0.0.1 (need %d consecutive ports starting at %d): %w", p, len(ports), basePort, err)
 		}
-		_ = ln.Close()
+		listeners = append(listeners, ln)
 	}
 
-	debugLevel := "warn"
 	relayCtx, cancel := context.WithCancel(ctx)
-	runtime := &localRelayRuntime{ports: ports, cancel: cancel}
-
+	runtime := &localRelayRuntime{
+		ports:  ports,
+		ctx:    relayCtx,
+		cancel: cancel,
+		failed: make(chan struct{}),
+	}
 	tcpPorts := strings.Join(ports[1:], ",")
-	for i := 1; i < len(ports); i++ {
+	for i, listener := range listeners {
+		var banner []string
+		if i == 0 {
+			banner = []string{tcpPorts}
+		}
 		runtime.wg.Add(1)
-		go func(p string) {
+		go func(ln net.Listener, banner []string) {
 			defer runtime.wg.Done()
-			_ = tcp.RunCtx(relayCtx, debugLevel, "127.0.0.1", p, password)
-		}(ports[i])
+			err := tcp.RunListenerCtx(relayCtx, "warn", ln, password, banner...)
+			if relayCtx.Err() == nil {
+				if err == nil {
+					err = fmt.Errorf("listener stopped unexpectedly")
+				}
+				runtime.fail(fmt.Errorf("relay listener %s: %w", ln.Addr(), err))
+			}
+		}(listener, banner)
 	}
-	runtime.wg.Add(1)
-	go func() {
-		defer runtime.wg.Done()
-		_ = tcp.RunCtx(relayCtx, debugLevel, "127.0.0.1", ports[0], password, tcpPorts)
-	}()
 
-	// Wait for relay to start accepting connections.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if err := tcp.PingServer(net.JoinHostPort("127.0.0.1", ports[0])); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			runtime.close()
-			return nil, fmt.Errorf("local relay did not become ready on 127.0.0.1:%s", ports[0])
-		}
+	ready := make(chan string, len(ports))
+	for _, port := range ports {
+		runtime.wg.Add(1)
+		go func(port string) {
+			defer runtime.wg.Done()
+			address := net.JoinHostPort("127.0.0.1", port)
+			ticker := time.NewTicker(50 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if err := tcp.PingServer(address); err == nil {
+					select {
+					case ready <- port:
+					case <-relayCtx.Done():
+					}
+					return
+				}
+				select {
+				case <-relayCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}(port)
+	}
+
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	readyPorts := make(map[string]bool, len(ports))
+	for len(readyPorts) < len(ports) {
 		select {
-		case <-ctx.Done():
+		case port := <-ready:
+			readyPorts[port] = true
+		case <-runtime.failed:
+			err := runtime.failureError()
 			runtime.close()
-			return nil, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+			return nil, fmt.Errorf("local relay failed during startup: %w", err)
+		case <-relayCtx.Done():
+			runtime.close()
+			if err := runtime.failureError(); err != nil {
+				return nil, fmt.Errorf("local relay failed during startup: %w", err)
+			}
+			return nil, fmt.Errorf("local relay startup canceled: %w", relayCtx.Err())
+		case <-timer.C:
+			missing := make([]string, 0, len(ports)-len(readyPorts))
+			for _, port := range ports {
+				if !readyPorts[port] {
+					missing = append(missing, port)
+				}
+			}
+			runtime.close()
+			return nil, fmt.Errorf("local relay did not become ready on ports %s", strings.Join(missing, ", "))
 		}
 	}
-
 	return runtime, nil
 }
-
 func applyCommonCrocOptions(ops *croc.Options) {
 	croc.Debug(false)
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
