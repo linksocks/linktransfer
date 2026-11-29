@@ -269,16 +269,16 @@ func TestRecvCommandHint(t *testing.T) {
 		URL:     defaultWSURL,
 		Threads: defaultThreads,
 	})
-	if defaults != "lt recv abc123" {
-		t.Fatalf("default hint = %q, want %q", defaults, "lt recv abc123")
+	if defaults != `lt recv "abc123"` {
+		t.Fatalf("default hint = %q, want %q", defaults, `lt recv "abc123"`)
 	}
 
-	custom := recvCommand("abc123", tunnelOptions{
-		URL:        "ws://relay.example:9000",
+	custom := recvCommand("abc 123", tunnelOptions{
+		URL:        "wss://relay.example:9000/path?token=a&mode=b",
 		Threads:    8,
 		DirectMode: "relay-only",
 	})
-	want := "lt recv abc123 --url ws://relay.example:9000 --threads 8 --direct-mode relay-only"
+	want := `lt recv "abc 123" --url "wss://relay.example:9000/path?token=a&mode=b" --threads 8 --direct-mode relay-only`
 	if custom != want {
 		t.Fatalf("custom hint = %q, want %q", custom, want)
 	}

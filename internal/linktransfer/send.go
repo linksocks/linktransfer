@@ -241,9 +241,9 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 // recvCommand renders the receiver command for the current tunnel settings so
 // the printed hint always matches the sender's relay address and port layout.
 func recvCommand(code string, t tunnelOptions) string {
-	parts := []string{"lt", "recv", code}
+	parts := []string{"lt", "recv", quoteShellArg(code)}
 	if t.URL != defaultWSURL {
-		parts = append(parts, "--url", t.URL)
+		parts = append(parts, "--url", quoteShellArg(t.URL))
 	}
 	if t.Threads != defaultThreads {
 		parts = append(parts, "--threads", strconv.Itoa(t.Threads))
@@ -252,6 +252,16 @@ func recvCommand(code string, t tunnelOptions) string {
 		parts = append(parts, "--direct-mode", t.DirectMode)
 	}
 	return strings.Join(parts, " ")
+}
+
+// quoteShellArg keeps ordinary arguments compatible with common command shells
+// and uses POSIX single-quote escaping when expansion or escaping is possible.
+func quoteShellArg(value string) string {
+	quoted := strconv.Quote(value)
+	if quoted == `"`+value+`"` && !strings.ContainsAny(value, "$`!") {
+		return quoted
+	}
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 func buildSendOptions(code, text string, zipFolder, noCompress, gitIgnore, yes, ask, quiet bool, exclude []string, throttleUpload string) croc.Options {
