@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/linksocks/croc/src/croc"
-	"github.com/linksocks/croc/src/models"
+	"github.com/linksocks/linktransfer/third_party/croc/src/croc"
+	"github.com/linksocks/linktransfer/third_party/croc/src/models"
 	"github.com/spf13/cobra"
 )
 

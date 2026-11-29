@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/linksocks/croc/src/comm"
-	"github.com/linksocks/croc/src/croc"
-	"github.com/linksocks/croc/src/tcp"
 	"github.com/linksocks/linksocks/linksocks"
+	"github.com/linksocks/linktransfer/third_party/croc/src/comm"
+	"github.com/linksocks/linktransfer/third_party/croc/src/croc"
+	"github.com/linksocks/linktransfer/third_party/croc/src/tcp"
 	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
 )
