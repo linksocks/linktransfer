@@ -31,6 +31,9 @@ func WithLogLevel(level string) serverOptsFunc {
 
 func WithRoomCleanupInterval(interval time.Duration) serverOptsFunc {
 	return func(s *server) error {
+		if interval <= 0 {
+			return fmt.Errorf("room cleanup interval must be greater than zero")
+		}
 		s.roomCleanupInterval = interval
 		return nil
 	}
@@ -38,11 +41,13 @@ func WithRoomCleanupInterval(interval time.Duration) serverOptsFunc {
 
 func WithRoomTTL(ttl time.Duration) serverOptsFunc {
 	return func(s *server) error {
+		if ttl <= 0 {
+			return fmt.Errorf("room TTL must be greater than zero")
+		}
 		s.roomTTL = ttl
 		return nil
 	}
 }
-
 func containsSlice(s []string, e string) bool {
 	for _, ss := range s {
 		if e == ss {

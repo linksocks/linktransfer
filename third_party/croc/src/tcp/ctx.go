@@ -12,12 +12,13 @@ import (
 
 // stop manages graceful shutdown of the TCP server
 type stop struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	// Track connections
-	server net.Listener
-	wg     sync.WaitGroup
-	gui    bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	cancelOnce sync.Once
+	serverMu   sync.RWMutex
+	server     net.Listener
+	wg         sync.WaitGroup
+	gui        bool
 }
 
 // newStop creates a new stop manager
@@ -31,24 +32,46 @@ func newStop(ctx context.Context) *stop {
 	return s
 }
 
-// Cancel initiate graceful shutdown
 func (s *stop) Cancel() {
 	log.Trace("tcp Cancel")
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
+	s.cancelOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+	})
+}
+
+func (s *stop) setServer(server net.Listener) {
+	s.serverMu.Lock()
+	s.server = server
+	canceled := s.ctx.Err() != nil
+	s.serverMu.Unlock()
+	if canceled {
+		_ = server.Close()
 	}
 }
 
+func (s *stop) getServer() net.Listener {
+	s.serverMu.RLock()
+	defer s.serverMu.RUnlock()
+	return s.server
+}
 func RunCtx(ctx context.Context, debugLevel, host, port, password string, banner ...string) error {
 	return RunWithOptionsAsync(host, port, password, WithBanner(banner...), WithLogLevel(debugLevel), WithCtx(ctx))
 }
 
+// RunListenerCtx serves an already-bound TCP listener and closes it on shutdown.
+func RunListenerCtx(ctx context.Context, debugLevel string, listener net.Listener, password string, banner ...string) error {
+	defer listener.Close()
+	return RunWithOptionsAsync("", "", password, WithBanner(banner...), WithLogLevel(debugLevel), WithCtx(ctx), func(s *server) error {
+		s.stop.setServer(listener)
+		return nil
+	})
+}
+
 func WithCtx(ctx context.Context) serverOptsFunc {
 	return func(s *server) error {
-		if s.stop.cancel != nil {
-			s.stop.cancel()
-		}
+		s.stop.Cancel()
 		s.stop = newStop(ctx)
 		s.stop.gui = true
 		return nil

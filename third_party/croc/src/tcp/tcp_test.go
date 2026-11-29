@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,8 +47,9 @@ func TestTCP(t *testing.T) {
 	assert.Nil(t, err)
 	c2, _, _, err := ConnectToTCPServer("127.0.0.1:8381", "pass123", "testRoom")
 	assert.Nil(t, err)
-	_, _, _, err = ConnectToTCPServer("127.0.0.1:8381", "pass123", "testRoom")
+	c3, _, _, err := ConnectToTCPServer("127.0.0.1:8381", "pass123", "testRoom")
 	assert.NotNil(t, err)
+	assert.Nil(t, c3)
 	_, _, _, err = ConnectToTCPServer("127.0.0.1:8381", "pass123", "testRoom", 1*time.Nanosecond)
 	assert.NotNil(t, err)
 
@@ -75,6 +79,166 @@ func TestTCP(t *testing.T) {
 
 	c1.Close()
 	time.Sleep(300 * time.Millisecond)
+}
+
+func TestListenAddressPreservesLoopback(t *testing.T) {
+	network, address, err := listenAddress("127.0.0.1", "9000")
+	if err != nil {
+		t.Fatalf("listenAddress() error = %v", err)
+	}
+	if network != "tcp4" || address != "127.0.0.1:9000" {
+		t.Fatalf("listenAddress() = (%q, %q), want (tcp4, 127.0.0.1:9000)", network, address)
+	}
+}
+
+func TestRunBindsRequestedLoopbackAddress(t *testing.T) {
+	reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reservation.Addr().(*net.TCPAddr).Port
+	if err := reservation.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	server := newDefaultServer()
+	server.host = "127.0.0.1"
+	server.port = fmt.Sprint(port)
+	server.password = "pass123"
+	server.stop = newStop(ctx)
+	server.stop.gui = true
+
+	done := make(chan error, 1)
+	go func() { done <- server.start() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var listener net.Listener
+	for time.Now().Before(deadline) {
+		listener = server.stop.getServer()
+		if listener != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if listener == nil {
+		cancel()
+		t.Fatal("TCP listener did not start")
+	}
+	address, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || !address.IP.IsLoopback() {
+		cancel()
+		t.Fatalf("listener address = %v, want loopback", listener.Addr())
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("server shutdown error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TCP server did not stop after context cancellation")
+	}
+}
+
+func TestRunCtxReturnsBindErrorWithoutCancellation(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+	done := make(chan error, 1)
+	go func() { done <- RunCtx(ctx, "warn", "127.0.0.1", port, "test") }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected bind error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bind failure did not return")
+	}
+}
+
+func TestRunListenerCtxCancelsIdleHandshake(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunListenerCtx(ctx, "warn", listener, "test") }()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not stop with an incomplete handshake")
+	}
+}
+
+func TestPipeStopsBothDirectionsAfterDisconnect(t *testing.T) {
+	relayLeft, peerLeft := net.Pipe()
+	relayRight, peerRight := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		pipe(relayLeft, relayRight)
+		close(done)
+	}()
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := peerLeft.Write([]byte("ping"))
+		writeDone <- err
+	}()
+	payload := make([]byte, 4)
+	if _, err := io.ReadFull(peerRight, payload); err != nil {
+		t.Fatalf("read relayed payload: %v", err)
+	}
+	if string(payload) != "ping" {
+		t.Fatalf("relayed payload = %q, want ping", payload)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write peer payload: %v", err)
+	}
+
+	_ = peerLeft.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("relay pipe did not stop after a peer disconnected")
+	}
+	_ = peerRight.Close()
+}
+
+func TestStopCancelConcurrent(t *testing.T) {
+	stop := newStop(context.Background())
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stop.Cancel()
+		}()
+	}
+	wg.Wait()
+	select {
+	case <-stop.ctx.Done():
+	default:
+		t.Fatal("Cancel() did not cancel the server context")
+	}
 }
 
 func TestTCPctx(t *testing.T) {
@@ -222,6 +386,7 @@ func TestRoomRecreationAfterTTL(t *testing.T) {
 
 	go RunWithOptionsAsync("127.0.0.1", "8389", "pass123",
 		WithRoomTTL(shortTTL),
+		WithRoomCleanupInterval(10*time.Millisecond),
 		WithLogLevel("error"))
 	time.Sleep(100 * time.Millisecond)
 
@@ -231,8 +396,7 @@ func TestRoomRecreationAfterTTL(t *testing.T) {
 	c1, _, _, _ := ConnectToTCPServer("127.0.0.1:8389", "pass123", roomName)
 	assert.NotNil(t, c1)
 
-	// 2. Close first client, room becomes empty
-	c1.Close()
+	// 2. Let the incomplete room expire while the first connection is still open.
 
 	// 3. Wait for room cleanup (TTL + buffer)
 	time.Sleep(shortTTL + 50*time.Millisecond)

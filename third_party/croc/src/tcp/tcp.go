@@ -3,7 +3,9 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -14,7 +16,6 @@ import (
 
 	"github.com/linksocks/linktransfer/third_party/croc/src/comm"
 	"github.com/linksocks/linktransfer/third_party/croc/src/crypt"
-	"github.com/linksocks/linktransfer/third_party/croc/src/models"
 )
 
 type server struct {
@@ -102,11 +103,10 @@ func (s *server) start() (err error) {
 		defer s.stop.wg.Done()
 		s.deleteOldRooms()
 	}()
-	// defer s.stopRoomDeletion()
-	defer s.stop.Cancel()
-	if s.stop.gui {
-		defer s.stop.wg.Wait()
-	}
+	defer func() {
+		s.stop.Cancel()
+		s.stop.wg.Wait()
+	}()
 
 	err = s.run()
 	err = Ignore(err)
@@ -116,52 +116,49 @@ func (s *server) start() (err error) {
 	return
 }
 
+func listenAddress(host, port string) (network, addr string, err error) {
+	network = "tcp"
+	addr = net.JoinHostPort(host, port)
+	if host == "" {
+		return
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		var resolved *net.IPAddr
+		resolved, err = net.ResolveIPAddr("ip", host)
+		if err != nil {
+			return
+		}
+		ip = resolved.IP
+	}
+	addr = net.JoinHostPort(ip.String(), port)
+	if ip.To4() != nil {
+		network = "tcp4"
+	} else {
+		network = "tcp6"
+	}
+	return
+}
+
 func (s *server) run() (err error) {
-	network := "tcp"
-	addr := net.JoinHostPort(s.host, s.port)
-	if s.host != "" {
-		ip := net.ParseIP(s.host)
-		if ip == nil {
-			var tcpIP *net.IPAddr
-			tcpIP, err = net.ResolveIPAddr("ip", s.host)
-			if err != nil {
-				return err
-			}
-			ip = tcpIP.IP
+	listener := s.stop.getServer()
+	if listener == nil {
+		network, addr, err := listenAddress(s.host, s.port)
+		if err != nil {
+			return err
 		}
-		addr = net.JoinHostPort(ip.String(), s.port)
-		if ip.To4() != nil {
-			network = "tcp4"
-		} else {
-			network = "tcp6"
+		lc := net.ListenConfig{}
+		listener, err = lc.Listen(s.stop.ctx, network, addr)
+		if err != nil {
+			return fmt.Errorf("error listening on %s: %w", addr, err)
 		}
-
+		s.stop.setServer(listener)
 	}
-	addr = strings.Replace(addr, "127.0.0.1", "0.0.0.0", 1)
-	log.Infof("starting TCP server on %s", addr)
-	lc := net.ListenConfig{}
-	s.stop.server, err = lc.Listen(s.stop.ctx, network, addr)
-	if err != nil {
-		return fmt.Errorf("error listening on %s: %w", addr, err)
-	}
-	defer s.stop.server.Close()
+	defer listener.Close()
+	log.Infof("started TCP server on %s", listener.Addr())
 
-	go func() {
-		dc := &net.Dialer{
-			Timeout: 100 * time.Millisecond,
-		}
-		if conn, err := dc.DialContext(s.stop.ctx, network, addr); err == nil {
-			log.Debugf("started TCP server on %s", addr)
-			conn.Close()
-		} else {
-			log.Errorf("started TCP server on %s : %v", addr, err)
-			s.stop.Cancel()
-		}
-	}()
-
-	// spawn a new goroutine whenever a client connects
 	for {
-		connection, err := s.stop.server.Accept()
+		connection, err := listener.Accept()
 		if err != nil {
 			return fmt.Errorf("problem accepting connection: %w", err)
 		}
@@ -169,6 +166,8 @@ func (s *server) run() (err error) {
 		s.stop.wg.Add(1)
 		go func(connection net.Conn) {
 			defer s.stop.wg.Done()
+			stopHandshake := context.AfterFunc(s.stop.ctx, func() { _ = connection.Close() })
+			defer stopHandshake()
 			c := comm.New(connection)
 			room, errCommunication := s.clientCommunication(c)
 			log.Debugf("room: %+v", room)
@@ -183,48 +182,38 @@ func (s *server) run() (err error) {
 				connection.Close()
 				return
 			}
-			ticker := time.NewTicker(1 * time.Second)
+			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
-				// check connection
-				log.Tracef("checking connection of room %s for %+v", room, c)
-				deleteIt := false
 				s.rooms.Lock()
 				roomData, ok := s.rooms.rooms[room]
-				if !ok {
-					log.Debug("room is gone")
+				if !ok || roomData.first != c {
 					s.rooms.Unlock()
 					return
 				}
-				log.Tracef("room: %+v", roomData)
-				if roomData.first != nil && roomData.second != nil {
-					log.Debug("rooms ready")
-					s.rooms.Unlock()
-					break
-				}
-				if roomData.first != nil {
-					errSend := roomData.first.Send([]byte{1})
-					if errSend != nil {
-						log.Debug(errSend)
-						deleteIt = true
-					}
-				}
+				ready := roomData.second != nil
+				first := roomData.first
 				s.rooms.Unlock()
-				if deleteIt {
-					s.deleteRoom(room)
+				if ready {
+					log.Debug("rooms ready")
 					break
+				}
+				if err := first.Send([]byte{1}); err != nil {
+					log.Debug(err)
+					s.deleteRoomIfFirst(room, c)
+					return
 				}
 				select {
 				case <-s.stop.ctx.Done():
 					log.Tracef("check: %v", s.stop.ctx.Err())
-					s.deleteRoom(room)
+					s.deleteRoomIfFirst(room, c)
 					return
 				case <-ticker.C:
-					// time.Sleep(1 * time.Second)
 				}
 			}
 		}(connection)
 	}
+
 }
 
 // deleteOldRooms checks for rooms at a regular interval and removes those that
@@ -235,34 +224,41 @@ func (s *server) deleteOldRooms() {
 		ticker.Stop()
 		log.Debug("room cleanup stopped")
 	}()
+	type expiredRoom struct {
+		name  string
+		first *comm.Comm
+	}
 	for next := true; next; {
-		roomsToDelete := []string{}
+		roomsToDelete := []expiredRoom{}
 		select {
 		case <-ticker.C:
 			s.rooms.Lock()
 			for room, roomData := range s.rooms.rooms {
-				if time.Since(roomData.opened) > s.roomTTL {
-					roomsToDelete = append(roomsToDelete, room)
+				if !roomData.full && time.Since(roomData.opened) > s.roomTTL {
+					roomsToDelete = append(roomsToDelete, expiredRoom{name: room, first: roomData.first})
 				}
 			}
 			s.rooms.Unlock()
 		case <-s.stop.ctx.Done():
-			if s.server != nil {
-				log.Debugf("stop TCP server on %s", s.server.Addr())
-				s.server.Close()
-				time.Sleep(time.Millisecond)
+			if listener := s.stop.getServer(); listener != nil {
+				log.Debugf("stop TCP server on %s", listener.Addr())
+				_ = listener.Close()
 			}
 			log.Debug("stop room cleanup fired")
 			s.rooms.Lock()
-			for room := range s.rooms.rooms {
-				roomsToDelete = append(roomsToDelete, room)
+			for room, roomData := range s.rooms.rooms {
+				roomsToDelete = append(roomsToDelete, expiredRoom{name: room, first: roomData.first})
 			}
 			s.rooms.Unlock()
 			next = false
 		}
 		for _, room := range roomsToDelete {
-			s.deleteRoom(room)
-			log.Debugf("room cleaned up: %s", room)
+			if room.first != nil {
+				s.deleteRoomIfFirst(room.name, room.first)
+			} else {
+				s.deleteRoom(room.name)
+			}
+			log.Debugf("room cleaned up: %s", room.name)
 		}
 	}
 }
@@ -378,7 +374,7 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 		err = c.Send(bSend)
 		if err != nil {
 			log.Error(err)
-			s.deleteRoom(room)
+			s.deleteRoomIfFirst(room, c)
 			return
 		}
 		log.Debugf("room %s has 1", room)
@@ -388,14 +384,12 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 		s.rooms.Unlock()
 		bSend, err = crypt.Encrypt([]byte("room full"), strongKeyForEncryption)
 		if err != nil {
-			return
+			return room, err
 		}
-		err = c.Send(bSend)
-		if err != nil {
-			log.Error(err)
-			return
+		if err = c.Send(bSend); err != nil {
+			return room, err
 		}
-		return
+		return room, fmt.Errorf("room full")
 	}
 	log.Debugf("room %s has 2", room)
 	s.rooms.rooms[room] = roomInfo{
@@ -411,29 +405,65 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 
-	// start piping
 	go func(com1, com2 *comm.Comm, wg *sync.WaitGroup) {
+		defer wg.Done()
 		log.Debug("starting pipes")
-		pipe(com1.Connection(), com2.Connection())
-		wg.Done()
+		pipe(newActivityConn(com1.Connection(), s.roomTTL), newActivityConn(com2.Connection(), s.roomTTL))
 		log.Debug("done piping")
 	}(otherConnection, c, &wg)
 
 	// tell the sender everything is ready
 	bSend, err = crypt.Encrypt([]byte("ok"), strongKeyForEncryption)
 	if err != nil {
+		s.deleteRoomIfConnections(room, otherConnection, c)
+		wg.Wait()
 		return
 	}
 	err = c.Send(bSend)
 	if err != nil {
-		s.deleteRoom(room)
+		s.deleteRoomIfConnections(room, otherConnection, c)
+		wg.Wait()
 		return
 	}
 	wg.Wait()
 
 	// delete room
-	s.deleteRoom(room)
+	s.deleteRoomIfConnections(room, otherConnection, c)
 	return
+}
+
+func (s *server) deleteRoomIfFirst(room string, first *comm.Comm) {
+	s.rooms.Lock()
+	defer s.rooms.Unlock()
+	roomData, ok := s.rooms.rooms[room]
+	if !ok || roomData.first != first {
+		return
+	}
+	log.Debugf("deleting room: %s", room)
+	if roomData.first != nil {
+		roomData.first.Close()
+	}
+	if roomData.second != nil {
+		roomData.second.Close()
+	}
+	delete(s.rooms.rooms, room)
+}
+
+func (s *server) deleteRoomIfConnections(room string, first, second *comm.Comm) {
+	s.rooms.Lock()
+	defer s.rooms.Unlock()
+	roomData, ok := s.rooms.rooms[room]
+	if !ok || roomData.first != first || roomData.second != second {
+		return
+	}
+	log.Debugf("deleting room: %s", room)
+	if roomData.first != nil {
+		roomData.first.Close()
+	}
+	if roomData.second != nil {
+		roomData.second.Close()
+	}
+	delete(s.rooms.rooms, room)
 }
 
 func (s *server) deleteRoom(room string) {
@@ -453,82 +483,91 @@ func (s *server) deleteRoom(room string) {
 	delete(s.rooms.rooms, room)
 }
 
-// chanFromConn creates a channel from a Conn object, and sends everything it
-//
-//	Read()s from the socket to the channel.
-func chanFromConn(conn net.Conn) chan []byte {
-	c := make(chan []byte, 1)
-	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Hour)); err != nil {
-		log.Warnf("can't set read deadline: %v", err)
-	}
-
-	go func() {
-		b := make([]byte, models.TCP_BUFFER_SIZE)
-		for {
-			n, err := conn.Read(b)
-			if n > 0 {
-				res := make([]byte, n)
-				// Copy the buffer so it doesn't get changed while read by the recipient.
-				copy(res, b[:n])
-				c <- res
-			}
-			if err != nil {
-				log.Debug(err)
-				c <- nil
-				break
-			}
-		}
-		log.Debug("exiting")
-	}()
-
-	return c
+type activityConn struct {
+	net.Conn
+	idleTimeout time.Duration
 }
 
-// pipe creates a full-duplex pipe between the two sockets and
-// transfers data from one to the other.
+func newActivityConn(conn net.Conn, idleTimeout time.Duration) net.Conn {
+	_ = conn.SetDeadline(time.Now().Add(idleTimeout))
+	return &activityConn{Conn: conn, idleTimeout: idleTimeout}
+}
+
+func (c *activityConn) touch() {
+	_ = c.Conn.SetDeadline(time.Now().Add(c.idleTimeout))
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (c *activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func closeWrite(conn net.Conn) (bool, error) {
+	if wrapped, ok := conn.(*activityConn); ok {
+		return closeWrite(wrapped.Conn)
+	}
+	if halfCloser, ok := conn.(interface{ CloseWrite() error }); ok {
+		return true, halfCloser.CloseWrite()
+	}
+	return false, conn.Close()
+}
+
 func pipe(conn1 net.Conn, conn2 net.Conn) {
-	chan1 := chanFromConn(conn1)
-	chan2 := chanFromConn(conn2)
+	done := make(chan error, 2)
+	copyDirection := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			_, err = closeWrite(dst)
+		}
+		if err != nil {
+			_ = conn1.Close()
+			_ = conn2.Close()
+		}
+		done <- err
+	}
+	go copyDirection(conn2, conn1)
+	go copyDirection(conn1, conn2)
 
-	for {
-		select {
-		case b1 := <-chan1:
-			if b1 == nil {
-				return
-			}
-			if _, err := conn2.Write(b1); err != nil {
-				log.Debugf("write error on channel 1: %v", err)
-				return
-			}
-
-		case b2 := <-chan2:
-			if b2 == nil {
-				return
-			}
-			if _, err := conn1.Write(b2); err != nil {
-				log.Debugf("write error on channel 2: %v", err)
-				return
-			}
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+			log.Debugf("relay pipe stopped: %v", err)
 		}
 	}
+	_ = conn1.Close()
+	_ = conn2.Close()
 }
-
-func PingServer(address string) (err error) {
+func PingServer(address string) error {
 	log.Debugf("pinging %s", address)
-	c, err := comm.NewConnection(address, 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	c, err := comm.NewConnectionCtx(ctx, address, 300*time.Millisecond)
 	if err != nil {
 		log.Debug(err)
-		return
+		return err
 	}
-	err = c.Send([]byte("ping"))
-	if err != nil {
+	stopClose := context.AfterFunc(ctx, c.Close)
+	defer stopClose()
+	defer c.Close()
+
+	if err := c.Send([]byte("ping")); err != nil {
 		log.Debug(err)
-		return
+		return err
 	}
 	b, err := c.Receive()
 	if err != nil {
 		log.Debug(err)
-		return
+		return err
 	}
 	if bytes.Equal(b, []byte("pong")) {
 		return nil
@@ -536,113 +575,108 @@ func PingServer(address string) (err error) {
 	return fmt.Errorf("no pong")
 }
 
-// ConnectToTCPServer will initiate a new connection
-// to the specified address, room with optional time limit
-func ConnectToTCPServer(address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, err error) {
-	if len(timelimit) > 0 {
-		c, err = comm.NewConnection(address, timelimit[0])
-	} else {
-		c, err = comm.NewConnection(address)
-	}
-	if err != nil {
-		log.Debug(err)
-		return
-	}
+// ConnectToTCPServer initiates a new connection to the specified address.
+func ConnectToTCPServer(address, password, room string, timelimit ...time.Duration) (*comm.Comm, string, string, error) {
+	return ConnectToTCPServerCtx(context.Background(), address, password, room, timelimit...)
+}
 
-	// get PAKE connection with server to establish strong key to transfer info
+func ConnectToTCPServerCtx(ctx context.Context, address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(timelimit) > 0 && timelimit[0] > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timelimit[0])
+		defer cancel()
+	}
+	c, err = comm.NewConnectionCtx(ctx, address, timelimit...)
+	if err != nil {
+		return nil, "", "", err
+	}
+	stopClose := context.AfterFunc(ctx, func() { c.Close() })
+	defer func() {
+		if !stopClose() && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if err != nil && c != nil {
+			c.Close()
+			c = nil
+		}
+	}()
+
 	A, err := pake.InitCurve(weakKey, 0, "siec")
 	if err != nil {
-		log.Debug(err)
 		return
 	}
-	err = c.Send(A.Bytes())
-	if err != nil {
-		log.Debug(err)
+	if err = c.Send(A.Bytes()); err != nil {
 		return
 	}
 	Bbytes, err := c.Receive()
 	if err != nil {
-		log.Debug(err)
 		return
 	}
-	err = A.Update(Bbytes)
-	if err != nil {
-		log.Debug(err)
+	if err = A.Update(Bbytes); err != nil {
 		return
 	}
 	strongKey, err := A.SessionKey()
 	if err != nil {
-		log.Debug(err)
 		return
 	}
 	log.Debugf("strong key: %x", strongKey)
 
 	strongKeyForEncryption, salt, err := crypt.New(strongKey, nil)
 	if err != nil {
-		log.Debug(err)
 		return
 	}
-	// send salt
-	err = c.Send(salt)
-	if err != nil {
-		log.Debug(err)
+	if err = c.Send(salt); err != nil {
 		return
 	}
 
 	log.Debugf("sending password '%s'", maskedPassword(password))
 	bSend, err := crypt.Encrypt([]byte(password), strongKeyForEncryption)
 	if err != nil {
-		log.Debug(err)
 		return
 	}
-	err = c.Send(bSend)
-	if err != nil {
-		log.Debug(err)
+	if err = c.Send(bSend); err != nil {
 		return
 	}
 	log.Debug("waiting for first ok")
 	enc, err := c.Receive()
 	if err != nil {
-		log.Debug(err)
 		return
 	}
 	data, err := crypt.Decrypt(enc, strongKeyForEncryption)
 	if err != nil {
-		log.Debug(err)
 		return
 	}
 	if !strings.Contains(string(data), "|||") {
 		err = fmt.Errorf("bad response: %s", string(data))
-		log.Debug(err)
 		return
 	}
-	banner = strings.Split(string(data), "|||")[0]
-	ipaddr = strings.Split(string(data), "|||")[1]
+	parts := strings.SplitN(string(data), "|||", 2)
+	banner, ipaddr = parts[0], parts[1]
 	log.Debugf("sending room; %s", room)
 	bSend, err = crypt.Encrypt([]byte(room), strongKeyForEncryption)
 	if err != nil {
-		log.Debug(err)
 		return
 	}
-	err = c.Send(bSend)
-	if err != nil {
-		log.Debug(err)
+	if err = c.Send(bSend); err != nil {
 		return
 	}
 	log.Debug("waiting for room confirmation")
 	enc, err = c.Receive()
 	if err != nil {
-		log.Debug(err)
 		return
 	}
 	data, err = crypt.Decrypt(enc, strongKeyForEncryption)
 	if err != nil {
-		log.Debug(err)
 		return
 	}
 	if !bytes.Equal(data, []byte("ok")) {
 		err = fmt.Errorf("got bad response: %s", data)
-		log.Debug(err)
+		return
+	}
+	if err = ctx.Err(); err != nil {
 		return
 	}
 	log.Debug("all set")
