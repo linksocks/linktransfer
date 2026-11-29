@@ -62,13 +62,17 @@ Or download pre-built binaries from [releases page](https://github.com/linksocks
 
 ### Docker
 
-```bash
-# Send a file
-docker run --rm -i jackzzs/linktransfer send ./file
+Run these commands in a Bash-compatible shell on Linux or macOS. The current directory is mounted as `/data`, so files are read from and saved to your host. The container runs with your user and group IDs to preserve file access permissions.
 
-# Receive a file
-docker run --rm -i jackzzs/linktransfer recv <code>
+```bash
+# Send a file from the current directory
+docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:/data" -w /data jackzzs/linktransfer send ./file
+
+# Receive files into the current directory (replace the example code)
+docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:/data" -w /data jackzzs/linktransfer recv 2f4e8c1d4a9b7c10
 ```
+
+Received files remain in the mounted directory after the container is removed.
 
 ## Self-Hosting the Server
 

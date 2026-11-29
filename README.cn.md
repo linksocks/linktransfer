@@ -62,13 +62,17 @@ go install github.com/linksocks/linktransfer/cmd/lt@latest
 
 ### Docker
 
-```bash
-# 发送文件
-docker run --rm -i jackzzs/linktransfer send ./file
+以下命令适用于 Linux 或 macOS 上兼容 Bash 的 Shell。将宿主机当前目录挂载到容器的 `/data`，并使用当前用户的 UID 和 GID 运行容器，以便正常读写文件。
 
-# 接收文件
-docker run --rm -i jackzzs/linktransfer recv <code>
+```bash
+# 发送当前目录中的文件
+docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:/data" -w /data jackzzs/linktransfer send ./file
+
+# 将文件接收到当前目录（请替换示例传输码）
+docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:/data" -w /data jackzzs/linktransfer recv 2f4e8c1d4a9b7c10
 ```
+
+容器退出并删除后，接收的文件仍保留在宿主机挂载目录中。
 
 ## 自部署服务器
 
