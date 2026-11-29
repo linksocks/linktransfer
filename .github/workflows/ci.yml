@@ -20,7 +20,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: ubuntu-latest
           - os: macos-latest
           - os: windows-latest
       fail-fast: false
@@ -38,3 +37,14 @@ jobs:
 
       - name: Run tests
         run: go test -v -race -coverprofile="coverage.txt" -covermode=atomic -coverpkg="./internal/linktransfer" "./internal/linktransfer/..."
+
+      - name: Run bundled Croc tests
+        if: runner.os == 'Linux'
+        run: go test -v -race ./third_party/croc/src/...
+
+
+      - name: Test compiled client transfer
+        if: runner.os == 'Linux'
+        run: |
+          go build -o "$RUNNER_TEMP/lt" ./cmd/lt
+          LT_CURRENT_BINARY="$RUNNER_TEMP/lt" go test -race -count=1 -run '^TestCurrentBinary(Transfer|ZipOutput)$' ./internal/linktransfer
