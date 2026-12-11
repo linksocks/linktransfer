@@ -69,6 +69,14 @@ func assertWorkingDirectory(t *testing.T, want string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	got, err = filepath.EvalSymlinks(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err = filepath.EvalSymlinks(want)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != want {
 		t.Fatalf("working directory = %q, want %q", got, want)
 	}
