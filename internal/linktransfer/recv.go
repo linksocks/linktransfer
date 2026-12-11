@@ -191,7 +191,7 @@ func waitPeerReady(ctx context.Context, trt *tunnelRuntime, timeout time.Duratio
 
 // watchPeerDisconnect reports when a previously-seen tunnel partner disappears.
 // peerLabel is used only in the returned error ("sender" / "receiver").
-func watchPeerDisconnect(ctx context.Context, trt *tunnelRuntime, peerLabel string) <-chan error {
+func watchPeerDisconnect(ctx context.Context, trt *tunnelRuntime, peerLabel string, initiallySeen bool) <-chan error {
 	if trt == nil || trt.partnerCount == nil {
 		return nil
 	}
@@ -219,8 +219,12 @@ func watchPeerDisconnect(ctx context.Context, trt *tunnelRuntime, peerLabel stri
 			}
 		}
 
-		seenPartner := trt.partnerCount() > 0
+		partnerCount := trt.partnerCount()
+		seenPartner := initiallySeen || partnerCount > 0
 		var lostSince time.Time
+		if seenPartner && partnerCount == 0 {
+			lostSince = time.Now()
+		}
 		discCh := currentDisconnect()
 
 		for {
@@ -401,10 +405,11 @@ func newRecvCmd(ctx context.Context) *cobra.Command {
 				}
 
 				done := make(chan error, 1)
+				senderPresent := trt.partnerCount != nil && trt.partnerCount() > 0
+				senderDisconnect := watchPeerDisconnect(attemptCtx, trt, "sender", senderPresent)
 				go func() {
 					done <- client.Receive()
 				}()
-				senderDisconnect := watchPeerDisconnect(attemptCtx, trt, "sender")
 
 				select {
 				case recvErr = <-done:

@@ -223,7 +223,7 @@ func TestWatchPeerDisconnectIgnoresStaleClosedSignal(t *testing.T) {
 		},
 	}
 
-	done := watchPeerDisconnect(ctx, trt, "sender")
+	done := watchPeerDisconnect(ctx, trt, "sender", true)
 	select {
 	case err := <-done:
 		t.Fatalf("watchPeerDisconnect() returned from stale signal: %v", err)
@@ -238,6 +238,31 @@ func TestWatchPeerDisconnectIgnoresStaleClosedSignal(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("watchPeerDisconnect() did not detect the lost partner")
+	}
+}
+
+func TestWatchPeerDisconnectDetectsPartnerLostBeforeWatcherStarts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var partners atomic.Int32
+	partners.Store(1)
+	trt := &tunnelRuntime{
+		partnerCount: func() int {
+			return int(partners.Load())
+		},
+	}
+
+	initiallySeen := trt.partnerCount() > 0
+	partners.Store(0)
+	done := watchPeerDisconnect(ctx, trt, "sender", initiallySeen)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("watchPeerDisconnect() returned nil error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchPeerDisconnect() missed a partner that disconnected before the watcher started")
 	}
 }
 

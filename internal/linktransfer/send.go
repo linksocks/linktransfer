@@ -176,11 +176,11 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 				}
 
 				done := make(chan error, 1)
+				receiverPresent := trt.partnerCount != nil && trt.partnerCount() > 0
+				receiverDisconnect := watchPeerDisconnect(attemptCtx, trt, "receiver", receiverPresent)
 				go func() {
 					done <- client.Send(filesInfo, emptyFolders, totalFolders)
 				}()
-
-				receiverDisconnect := watchPeerDisconnect(attemptCtx, trt, "receiver")
 
 				select {
 				case sendErr = <-done:
