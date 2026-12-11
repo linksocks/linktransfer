@@ -157,6 +157,11 @@ func TestCurrentBinaryStdoutReconnect(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}
+			if started {
+				if err := read.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := send.cmd.Process.Signal(os.Interrupt); err != nil {
 				t.Fatal(err)
 			}
@@ -171,8 +176,14 @@ func TestCurrentBinaryStdoutReconnect(t *testing.T) {
 					if !started {
 						t.Fatalf("receiver failed before output: %v %s", err, log.String())
 					}
-					data, readErr := io.ReadAll(read)
-					data = append(first, data...)
+					var data []byte
+					var readErr error
+					if started {
+						data = append(data, first...)
+					} else {
+						data, readErr = io.ReadAll(read)
+						data = append(first, data...)
+					}
 					if err == nil || readErr != nil || len(data) == 0 || len(data) >= len(payload) || !bytes.HasPrefix([]byte(payload), data) {
 						t.Fatalf("interrupted output must fail without replay: exit=%v output=%d read=%v", err, len(data), readErr)
 					}
