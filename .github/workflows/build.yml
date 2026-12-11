@@ -1,6 +1,9 @@
 name: Build Release Binaries
 
 on:
+  push:
+    branches:
+      - publish-release-v1.0.17
   workflow_dispatch:
   release:
     types: [released]
@@ -90,4 +93,5 @@ jobs:
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v1.0.17
           files: linktransfer-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.extension }}
