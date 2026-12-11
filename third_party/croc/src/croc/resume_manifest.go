@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,9 +26,44 @@ func blocksFor(size, blockSize int64) int64 {
 	return 1 + (size-1)/blockSize
 }
 
-// Build a bounded manifest of SHA-256 block digests. Larger files use larger
-// blocks so the metadata does not grow without bound.
 func buildResumeManifest(ctx context.Context, filename string, size int64, budget int) (int64, []byte, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer file.Close()
+	return buildResumeManifestFile(ctx, file, size, budget)
+}
+
+func buildResumeManifestRoot(ctx context.Context, root *os.Root, name string, size int64, budget int) (blockSize int64, digests []byte, retErr error) {
+	before, err := root.Lstat(name)
+	if err != nil {
+		return 0, nil, err
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, file.Close())
+	}()
+	opened, err := file.Stat()
+	if err != nil || !utils.SameFileSnapshot(before, opened) {
+		return 0, nil, errors.Join(fmt.Errorf("source file changed while opening: %s", name), err)
+	}
+	blockSize, digests, retErr = buildResumeManifestFile(ctx, file, size, budget)
+	if retErr != nil {
+		return 0, nil, retErr
+	}
+	after, statErr := file.Stat()
+	current, pathErr := root.Lstat(name)
+	if statErr != nil || pathErr != nil || !utils.SameFileSnapshot(opened, after) || !utils.SameFileSnapshot(opened, current) {
+		return 0, nil, errors.Join(fmt.Errorf("source file changed while building resume manifest: %s", name), statErr, pathErr)
+	}
+	return blockSize, digests, nil
+}
+
+func buildResumeManifestFile(ctx context.Context, file *os.File, size int64, budget int) (int64, []byte, error) {
 	chunks := blocksFor(size, transferChunkSize)
 	maxBlocks := min(maxResumeBlocks, budget/sha256.Size)
 	if chunks < 2 || maxBlocks < 2 {
@@ -35,17 +71,15 @@ func buildResumeManifest(ctx context.Context, filename string, size int64, budge
 	}
 	blockSize := blocksFor(chunks, int64(maxBlocks)) * transferChunkSize
 	blocks := blocksFor(size, blockSize)
-	file, err := os.Open(filename)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
 		return 0, nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() != size {
-		return 0, nil, fmt.Errorf("source file changed: %s", filename)
+		return 0, nil, fmt.Errorf("source file changed: %s", file.Name())
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return 0, nil, err
 	}
 	reader := utils.NewCtxFile(ctx, file)
 	digests := make([]byte, 0, int(blocks)*sha256.Size)
@@ -61,7 +95,6 @@ func buildResumeManifest(ctx context.Context, filename string, size int64, budge
 	}
 	return blockSize, digests, nil
 }
-
 func verifiedMissingRanges(ctx context.Context, file *os.File, info FileInfo) ([]int64, error) {
 	blockSize := info.ResumeBlockSize
 	if blockSize < transferChunkSize || blockSize%transferChunkSize != 0 {
@@ -101,7 +134,16 @@ func verifiedMissingRanges(ctx context.Context, file *os.File, info FileInfo) ([
 }
 
 func (c *Client) verifyReceivedFile(filename string, info FileInfo) error {
-	hash, err := c.stop.hash(filename, c.Options.HashAlgorithm)
+	relative, err := c.receiveRelativePath(filename)
+	if err != nil {
+		return &FileOperationError{Operation: "verify file", Path: filename, Err: err}
+	}
+	root, err := c.receiveRoot()
+	if err != nil {
+		return &FileOperationError{Operation: "open output directory", Path: ".", Err: err}
+	}
+	defer root.Close()
+	hash, err := c.stop.hashRootFile(root, relative, c.Options.HashAlgorithm)
 	if err != nil {
 		if c.stop.ctx.Err() != nil {
 			return c.stop.ctx.Err()

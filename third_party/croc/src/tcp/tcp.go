@@ -26,8 +26,11 @@ type server struct {
 	password   string
 	rooms      roomMap
 
-	roomCleanupInterval time.Duration
-	roomTTL             time.Duration
+	roomCleanupInterval     time.Duration
+	roomTTL                 time.Duration
+	handshakeTimeout        time.Duration
+	maxConcurrentHandshakes int
+	handshakeSlots          chan struct{}
 
 	// stopRoomCleanup chan struct{}
 	// replaced by stop ctx.go
@@ -48,11 +51,19 @@ type roomMap struct {
 
 const pingRoom = "pinglkasjdlfjsaldjf"
 
+const (
+	defaultHandshakeTimeout        = 10 * time.Second
+	defaultMaxConcurrentHandshakes = 64
+	maxAllowedConcurrentHandshakes = 1024
+)
+
 // newDefaultServer initializes a new server, with some default configuration options
 func newDefaultServer() *server {
 	s := new(server)
 	s.roomCleanupInterval = DEFAULT_ROOM_CLEANUP_INTERVAL
 	s.roomTTL = DEFAULT_ROOM_TTL
+	s.handshakeTimeout = defaultHandshakeTimeout
+	s.maxConcurrentHandshakes = defaultMaxConcurrentHandshakes
 	s.debugLevel = DEFAULT_LOG_LEVEL
 	// s.stopRoomCleanup = make(chan struct{}) replaced by stop
 	s.stop = newStop(context.Background())
@@ -91,6 +102,10 @@ func maskedPassword(password string) (s string) {
 
 func (s *server) start() (err error) {
 	log.SetLevel(s.debugLevel)
+	if s.handshakeTimeout <= 0 || s.maxConcurrentHandshakes <= 0 || s.maxConcurrentHandshakes > maxAllowedConcurrentHandshakes {
+		return fmt.Errorf("invalid handshake limits")
+	}
+	s.handshakeSlots = make(chan struct{}, s.maxConcurrentHandshakes)
 
 	log.Debugf("starting with password '%s'", maskedPassword(s.password))
 
@@ -163,13 +178,30 @@ func (s *server) run() (err error) {
 			return fmt.Errorf("problem accepting connection: %w", err)
 		}
 		log.Debugf("client %s connected", connection.RemoteAddr().String())
+		select {
+		case s.handshakeSlots <- struct{}{}:
+		default:
+			log.Debug("rejecting connection: concurrent handshake limit reached")
+			_ = connection.Close()
+			continue
+		}
 		s.stop.wg.Add(1)
 		go func(connection net.Conn) {
 			defer s.stop.wg.Done()
+			var releaseOnce sync.Once
+			releaseHandshake := func() {
+				releaseOnce.Do(func() { <-s.handshakeSlots })
+			}
+			defer releaseHandshake()
+			handshakeCtx, cancelHandshake := context.WithTimeout(s.stop.ctx, s.handshakeTimeout)
+			defer cancelHandshake()
 			stopHandshake := context.AfterFunc(s.stop.ctx, func() { _ = connection.Close() })
 			defer stopHandshake()
 			c := comm.New(connection)
-			room, errCommunication := s.clientCommunication(c)
+			room, errCommunication := s.clientCommunication(handshakeCtx, c, func() {
+				cancelHandshake()
+				releaseHandshake()
+			})
 			log.Debugf("room: %+v", room)
 			log.Debugf("err: %+v", errCommunication)
 			if errCommunication != nil {
@@ -271,13 +303,34 @@ func (s *server) deleteOldRooms() {
 
 var weakKey = []byte{1, 2, 3}
 
-func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
+func receiveHandshakeMessage(ctx context.Context, c *comm.Comm) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return c.ReceiveUntil(deadline)
+	}
+	return c.Receive()
+}
+
+func sendHandshakeMessage(ctx context.Context, c *comm.Comm, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_, err := c.WriteContext(ctx, payload, deadline)
+		return err
+	}
+	return c.Send(payload)
+}
+
+func (s *server) clientCommunication(ctx context.Context, c *comm.Comm, onHandshakeComplete func()) (room string, err error) {
 	// establish secure password with PAKE for communication with relay
 	B, err := pake.InitCurve(weakKey, 1, "siec")
 	if err != nil {
 		return
 	}
-	Abytes, err := c.Receive()
+	Abytes, err := receiveHandshakeMessage(ctx, c)
 	if err != nil {
 		return
 	}
@@ -285,14 +338,17 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	if bytes.Equal(Abytes, []byte("ping")) {
 		room = pingRoom
 		log.Debug("sending back pong")
-		c.Send([]byte("pong"))
+		if err := sendHandshakeMessage(ctx, c, []byte("pong")); err != nil {
+			return "", err
+		}
+		onHandshakeComplete()
 		return
 	}
 	err = B.Update(Abytes)
 	if err != nil {
 		return
 	}
-	err = c.Send(B.Bytes())
+	err = sendHandshakeMessage(ctx, c, B.Bytes())
 	if err != nil {
 		return
 	}
@@ -303,7 +359,7 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	log.Debugf("strongkey: %x", strongKey)
 
 	// receive salt
-	salt, err := c.Receive()
+	salt, err := receiveHandshakeMessage(ctx, c)
 	if err != nil {
 		return
 	}
@@ -313,7 +369,7 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	}
 
 	log.Debugf("waiting for password")
-	passwordBytesEnc, err := c.Receive()
+	passwordBytesEnc, err := receiveHandshakeMessage(ctx, c)
 	if err != nil {
 		return
 	}
@@ -324,7 +380,7 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	if strings.TrimSpace(string(passwordBytes)) != s.password {
 		err = fmt.Errorf("bad password")
 		enc, _ := crypt.Encrypt([]byte(err.Error()), strongKeyForEncryption)
-		if err = c.Send(enc); err != nil {
+		if err = sendHandshakeMessage(ctx, c, enc); err != nil {
 			return "", fmt.Errorf("send error: %w", err)
 		}
 		return
@@ -340,14 +396,14 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	if err != nil {
 		return
 	}
-	err = c.Send(bSend)
+	err = sendHandshakeMessage(ctx, c, bSend)
 	if err != nil {
 		return
 	}
 
 	// wait for client to tell me which room they want
 	log.Debug("waiting for answer")
-	enc, err := c.Receive()
+	enc, err := receiveHandshakeMessage(ctx, c)
 	if err != nil {
 		return
 	}
@@ -371,12 +427,13 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 		if err != nil {
 			return
 		}
-		err = c.Send(bSend)
+		err = sendHandshakeMessage(ctx, c, bSend)
 		if err != nil {
 			log.Error(err)
 			s.deleteRoomIfFirst(room, c)
 			return
 		}
+		onHandshakeComplete()
 		log.Debugf("room %s has 1", room)
 		return
 	}
@@ -386,7 +443,7 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 		if err != nil {
 			return room, err
 		}
-		if err = c.Send(bSend); err != nil {
+		if err = sendHandshakeMessage(ctx, c, bSend); err != nil {
 			return room, err
 		}
 		return room, fmt.Errorf("room full")
@@ -401,32 +458,27 @@ func (s *server) clientCommunication(c *comm.Comm) (room string, err error) {
 	otherConnection := s.rooms.rooms[room].first
 	s.rooms.Unlock()
 
-	// second connection is the sender, time to staple connections
+	// tell the sender everything is ready
+	bSend, err = crypt.Encrypt([]byte("ok"), strongKeyForEncryption)
+	if err != nil {
+		s.deleteRoomIfConnections(room, otherConnection, c)
+		return
+	}
+	if err = sendHandshakeMessage(ctx, c, bSend); err != nil {
+		s.deleteRoomIfConnections(room, otherConnection, c)
+		return
+	}
+	onHandshakeComplete()
+
 	var wg sync.WaitGroup
 	wg.Add(1)
-
 	go func(com1, com2 *comm.Comm, wg *sync.WaitGroup) {
 		defer wg.Done()
 		log.Debug("starting pipes")
 		pipe(newActivityConn(com1.Connection(), s.roomTTL), newActivityConn(com2.Connection(), s.roomTTL))
 		log.Debug("done piping")
 	}(otherConnection, c, &wg)
-
-	// tell the sender everything is ready
-	bSend, err = crypt.Encrypt([]byte("ok"), strongKeyForEncryption)
-	if err != nil {
-		s.deleteRoomIfConnections(room, otherConnection, c)
-		wg.Wait()
-		return
-	}
-	err = c.Send(bSend)
-	if err != nil {
-		s.deleteRoomIfConnections(room, otherConnection, c)
-		wg.Wait()
-		return
-	}
 	wg.Wait()
-
 	// delete room
 	s.deleteRoomIfConnections(room, otherConnection, c)
 	return

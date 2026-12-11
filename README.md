@@ -30,6 +30,37 @@ lt send ./path/to/file
 lt recv 2f4e8c1d4a9b7c10
 ```
 
+The sender prints separate commands for POSIX shells, PowerShell, and Windows Command Prompt (CMD). Run the command matching the receiver's shell. The CMD form uses Windows PowerShell's encoded-command support to preserve special characters safely.
+
+### Confirm a transfer
+
+Add `--ask` on the side that should confirm the transfer. Each side controls its own confirmation independently. The preview shows the directory hierarchy, file and folder counts, and transfer size. Long names, deep paths, and large file lists are shortened automatically; the omitted counts are shown below the preview. When `--zip` packs folders, the preview shows their original contents and a ZIP notice.
+
+```bash
+lt send ./project --zip --ask
+lt recv <code> --ask
+```
+
+### File permissions
+
+Received files use the receiving system's default permissions and retain the source modification time. To preserve the source file permission bits as well, add `--preserve-permissions` to the receive command:
+
+```bash
+lt recv 2f4e8c1d4a9b7c10 --preserve-permissions
+```
+
+Permissions are applied after successful reception, including files extracted from ZIP archives. Ownership and ACLs are not transferred; permission support depends on the receiving platform.
+
+### ZIP extraction limits
+
+ZIP archives are checked against compressed-size and expanded-size limits before extraction and while data is being written. The defaults are 50 GiB per compressed archive, 10 GiB per expanded file, and 50 GiB total expanded size. Increase them on the receiving side when needed:
+
+```bash
+lt recv <code> --max-archive-bytes 100GiB --max-archive-file-size 100GiB --max-archive-size 300GiB
+```
+
+Sizes accept bytes (`B`), decimal units (`KB`, `MB`, `GB`, `TB`), or binary units (`KiB`, `MiB`, `GiB`, `TiB`). These limits apply to ZIP archives; ordinary file transfers are unaffected.
+
 ### Send text
 
 ```bash

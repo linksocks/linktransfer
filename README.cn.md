@@ -30,6 +30,37 @@ lt send ./path/to/file
 lt recv 2f4e8c1d4a9b7c10
 ```
 
+发送端会分别输出 POSIX Shell、PowerShell 和 Windows 命令提示符（CMD）对应的接收命令，请在接收端选择匹配的那一条。CMD 命令使用 Windows 自带 PowerShell 的编码参数方式，避免特殊字符被命令行错误解析。
+
+### 传输确认
+
+在需要确认的一端添加 `--ask`，两端独立控制是否确认。确认时会按目录层级展示文件清单、文件和目录数量及传输大小，自动省略过长的名称、过深的路径和过多的条目，并显示剩余数量。使用 `--zip` 打包目录时，清单展示原始文件及 ZIP 打包提示。
+
+```bash
+lt send ./project --zip --ask
+lt recv <code> --ask
+```
+
+### 文件权限
+
+接收的文件默认使用接收端系统的权限设置，并保留源文件的最后修改时间。如需同时保留源文件权限，可在接收端添加 `--preserve-permissions`：
+
+```bash
+lt recv 2f4e8c1d4a9b7c10 --preserve-permissions
+```
+
+文件权限在成功接收后恢复，ZIP 解压后的文件也遵循该规则。不传输文件所有者及 ACL，具体权限支持取决于接收端平台。
+
+### ZIP 解压限制
+
+接收端会在传输前检查 ZIP 压缩文件本身的大小，并在解压前检查声明的展开体积、实际写入时继续限制展开数据。默认压缩归档最多 50 GiB、单个展开文件最多 10 GiB、全部展开内容最多 50 GiB。如需接收更大的 ZIP，可在接收端调整：
+
+```bash
+lt recv <code> --max-archive-bytes 100GiB --max-archive-file-size 100GiB --max-archive-size 300GiB
+```
+
+大小单位支持字节（`B`）、十进制单位（`KB`、`MB`、`GB`、`TB`）和二进制单位（`KiB`、`MiB`、`GiB`、`TiB`）。限制仅作用于 ZIP 归档，普通文件传输不受影响。
+
 ### 发送文本
 
 ```bash

@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"github.com/denisbrodbeck/machineid"
 	log "github.com/linksocks/linktransfer/third_party/croc/src/log"
-	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/schollz/pake/v3"
 	"github.com/schollz/peerdiscovery"
 	"github.com/schollz/progressbar/v3"
@@ -32,6 +31,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linksocks/linktransfer/third_party/croc/src/comm"
 	"github.com/linksocks/linktransfer/third_party/croc/src/compress"
@@ -62,41 +62,46 @@ func Debug(debug bool) {
 
 // Options specifies user specific options
 type Options struct {
-	IsSender            bool
-	SharedSecret        string
-	RoomName            string
-	Debug               bool
-	RelayAddress        string
-	RelayAddress6       string
-	RelayPorts          []string
-	RelayPassword       string
-	Stdout              bool
-	NoPrompt            bool
-	NoMultiplexing      bool
-	DisableLocal        bool
-	OnlyLocal           bool
-	IgnoreStdin         bool
-	Ask                 bool
-	SendingText         bool
-	NoCompress          bool
-	IP                  string
-	Overwrite           bool
-	AutoResume          bool
-	ResumeState         *ResumeState
-	Curve               string
-	HashAlgorithm       string
-	ThrottleUpload      string
-	ZipFolder           bool
-	TestFlag            bool
-	GitIgnore           bool
-	MulticastAddress    string
-	ShowQrCode          bool
-	Exclude             []string
-	Quiet               bool
-	DisableClipboard    bool
-	ExtendedClipboard   bool
-	DisplayName         string
-	SilenceInstructions bool
+	IsSender             bool
+	SharedSecret         string
+	RoomName             string
+	Debug                bool
+	RelayAddress         string
+	RelayAddress6        string
+	RelayPorts           []string
+	RelayPassword        string
+	Stdout               bool
+	NoPrompt             bool
+	NoMultiplexing       bool
+	DisableLocal         bool
+	OnlyLocal            bool
+	IgnoreStdin          bool
+	Ask                  bool
+	SendingText          bool
+	NoCompress           bool
+	IP                   string
+	Overwrite            bool
+	PreservePermissions  bool
+	MaxArchiveFileBytes  int64
+	MaxArchiveTotalBytes int64
+	MaxArchiveBytes      int64
+	MaxArchiveEntries    int
+	AutoResume           bool
+	ResumeState          *ResumeState
+	Curve                string
+	HashAlgorithm        string
+	ThrottleUpload       string
+	ZipFolder            bool
+	TestFlag             bool
+	GitIgnore            bool
+	MulticastAddress     string
+	ShowQrCode           bool
+	Exclude              []string
+	Quiet                bool
+	DisableClipboard     bool
+	ExtendedClipboard    bool
+	DisplayName          string
+	SilenceInstructions  bool
 }
 
 type SimpleMessage struct {
@@ -126,6 +131,8 @@ type Client struct {
 	TotalNumberFolders        int
 	FilesToTransferCurrentNum int
 	FilesHasFinished          map[int]struct{}
+	finishedSnapshots         map[int]os.FileInfo
+	conflictSkipped           map[int]struct{}
 	TotalFilesIgnored         int
 
 	// send / receive information of current file
@@ -165,7 +172,16 @@ type Client struct {
 	// recipientFinishedLocally tracks completion of the receiver's payload before
 	// waiting for the sender's final acknowledgement.
 	recipientFinishedLocally bool
+	senderApproved           bool
+	senderApprovedMachineID  string
+	awaitingSenderApproval   bool
+	approvalPreview          transferPreview
 	stdoutDir                string
+	stdoutDirInfo            os.FileInfo
+	archiveDir               string
+	archiveDirInfo           os.FileInfo
+	destinations             destinationLease
+	caseProbe                utils.CaseSensitivityProbe
 
 	// ctx.go for graceful shutdown
 	*stop
@@ -180,20 +196,26 @@ type Chunk struct {
 
 // FileInfo registers the information about the file
 type FileInfo struct {
-	Name            string      `json:"n,omitempty"`
-	FolderRemote    string      `json:"fr,omitempty"`
-	FolderSource    string      `json:"fs,omitempty"`
-	Hash            []byte      `json:"h,omitempty"`
-	ResumeBlockSize int64       `json:"rbs,omitempty"`
-	ResumeHashes    []byte      `json:"rh,omitempty"`
-	Size            int64       `json:"s,omitempty"`
-	ModTime         time.Time   `json:"m,omitempty"`
-	IsCompressed    bool        `json:"c,omitempty"`
-	IsEncrypted     bool        `json:"e,omitempty"`
-	Symlink         string      `json:"sy,omitempty"`
-	Mode            os.FileMode `json:"md,omitempty"`
-	TempFile        bool        `json:"tf,omitempty"`
-	IsIgnored       bool        `json:"ig,omitempty"`
+	Name                    string      `json:"n,omitempty"`
+	FolderRemote            string      `json:"fr,omitempty"`
+	FolderSource            string      `json:"-"`
+	Hash                    []byte      `json:"h,omitempty"`
+	ResumeBlockSize         int64       `json:"rbs,omitempty"`
+	ResumeHashes            []byte      `json:"rh,omitempty"`
+	Size                    int64       `json:"s,omitempty"`
+	ModTime                 time.Time   `json:"m,omitempty"`
+	IsCompressed            bool        `json:"c,omitempty"`
+	IsEncrypted             bool        `json:"e,omitempty"`
+	Symlink                 string      `json:"sy,omitempty"`
+	Mode                    os.FileMode `json:"md,omitempty"`
+	TempFile                bool        `json:"tf,omitempty"`
+	IsIgnored               bool        `json:"ig,omitempty"`
+	packedPreview           *transferPreview
+	sourceInfo              os.FileInfo
+	sourceParentInfo        os.FileInfo
+	approvedDestinationHash []byte
+	tempContentHash         []byte
+	tempHashAlgorithm       string
 }
 
 // RemoteFileRequest requests specific bytes
@@ -201,6 +223,7 @@ type RemoteFileRequest struct {
 	CurrentFileChunkRanges    []int64
 	FilesToTransferCurrentNum int
 	MachineID                 string
+	ApprovalOnly              bool `json:"approvalOnly,omitempty"`
 }
 
 // SenderInfo lists the files to be transferred
@@ -209,10 +232,11 @@ type SenderInfo struct {
 	EmptyFoldersToTransfer []FileInfo
 	TotalNumberFolders     int
 	MachineID              string
-	Ask                    bool
+	SenderApprovalRequired bool `json:"senderApprovalRequired,omitempty"`
 	SendingText            bool
 	NoCompress             bool
 	HashAlgorithm          string
+	Preview                *transferPreview `json:"preview,omitempty"`
 }
 
 // New establishes a new connection for transferring files between two instances.
@@ -222,8 +246,22 @@ func New(ops Options) (c *Client, err error) {
 
 	// setup basic info
 	c.Options = ops
+	if c.Options.MaxArchiveFileBytes == 0 {
+		c.Options.MaxArchiveFileBytes = utils.DefaultMaxArchiveFileBytes
+	}
+	if c.Options.MaxArchiveTotalBytes == 0 {
+		c.Options.MaxArchiveTotalBytes = utils.DefaultMaxArchiveTotalBytes
+	}
+	if c.Options.MaxArchiveBytes == 0 {
+		c.Options.MaxArchiveBytes = utils.DefaultMaxArchiveBytes
+	}
+	if c.Options.MaxArchiveEntries == 0 {
+		c.Options.MaxArchiveEntries = utils.DefaultMaxArchiveEntries
+	}
+	if c.Options.MaxArchiveFileBytes < 0 || c.Options.MaxArchiveTotalBytes < 0 || c.Options.MaxArchiveBytes < 0 || c.Options.MaxArchiveEntries < 0 {
+		return nil, fmt.Errorf("archive extraction limits cannot be negative")
+	}
 	Debug(c.Options.Debug)
-
 	if len(c.Options.SharedSecret) < 6 {
 		err = fmt.Errorf("code is too short")
 		return
@@ -284,47 +322,6 @@ func isEmptyFolder(folderPath string) (bool, error) {
 	return false, nil
 }
 
-// helper function to walk each subfolder and parses against an ignore file.
-// returns a hashmap Key: Absolute filepath, Value: boolean (true=ignore)
-func gitWalk(dir string, gitObj *ignore.GitIgnore, files map[string]bool) {
-	var ignoredDir bool
-	var current string
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if isChild(current, path) && ignoredDir {
-			files[path] = true
-			return nil
-		}
-		if info.IsDir() && filepath.Base(path) == filepath.Base(dir) {
-			ignoredDir = false // Skip applying ignore rules for root directory
-			return nil
-		}
-		if gitObj.MatchesPath(info.Name()) {
-			files[path] = true
-			ignoredDir = true
-			current = path
-			return nil
-		} else {
-			files[path] = false
-			ignoredDir = false
-			return nil
-		}
-	})
-	if err != nil {
-		log.Errorf("filepath error")
-	}
-}
-
-func isChild(parentPath, childPath string) bool {
-	relPath, err := filepath.Rel(parentPath, childPath)
-	if err != nil {
-		return false
-	}
-	return !strings.HasPrefix(relPath, "..")
-}
-
 func isExcluded(path string, exclusions []string) bool {
 	path = strings.ToLower(filepath.ToSlash(path))
 	for _, exclusion := range exclusions {
@@ -338,27 +335,46 @@ func isExcluded(path string, exclusions []string) bool {
 
 // This function retrieves the important file information
 // for every file that will be transferred
-func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []string) (filesInfo []FileInfo, emptyFolders []FileInfo, totalNumberFolders int, err error) {
+func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []string) ([]FileInfo, []FileInfo, int, error) {
+	return GetFilesInfoWithOutput(fnames, zipfolder, ignoreGit, exclusions, os.Stderr)
+}
+
+func GetFilesInfoWithOutput(fnames []string, zipfolder bool, ignoreGit bool, exclusions []string, output io.Writer) ([]FileInfo, []FileInfo, int, error) {
+	return GetFilesInfoWithContext(context.Background(), fnames, zipfolder, ignoreGit, exclusions, output, ".")
+}
+
+func GetFilesInfoWithContext(ctx context.Context, fnames []string, zipfolder bool, ignoreGit bool, exclusions []string, output io.Writer, tempDir string) (filesInfo []FileInfo, emptyFolders []FileInfo, totalNumberFolders int, err error) {
 	// fnames: the relative/absolute paths of files/folders that will be transferred
 	totalNumberFolders = 0
-	temporaryFiles := make([]string, 0)
+	temporaryFiles := make([]temporarySourceFile, 0)
+	generatedArchives := make(map[string]struct{})
+	var archiveFolders []FileInfo
 	completed := false
 	defer func() {
 		if !completed {
 			for _, temporaryFile := range temporaryFiles {
-				_ = os.Remove(temporaryFile)
+				err = errors.Join(err, removeOwnedTempFile(temporaryFile.path, temporaryFile.info, temporaryFile.hash, temporaryFile.algorithm))
 			}
 		}
 	}()
 
 	var paths []string
 	for _, fname := range fnames {
-		// Support wildcard
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
 		if strings.Contains(fname, "*") {
+			if _, statErr := os.Lstat(fname); statErr == nil {
+				paths = append(paths, fname)
+				continue
+			}
 			matches, errGlob := filepath.Glob(fname)
 			if errGlob != nil {
 				err = errGlob
 				return
+			}
+			if len(matches) == 0 {
+				return nil, nil, 0, fmt.Errorf("no files match pattern %q", fname)
 			}
 			paths = append(paths, matches...)
 			continue
@@ -368,46 +384,18 @@ func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []
 	}
 	ignoredPaths := make(map[string]bool)
 	if ignoreGit {
-		wd, wdErr := os.Stat(".gitignore")
-		if wdErr == nil {
-			gitIgnore, gitErr := ignore.CompileIgnoreFile(wd.Name())
-			if gitErr == nil {
-				for _, path := range paths {
-					abs, absErr := filepath.Abs(path)
-					if absErr != nil {
-						err = absErr
-						return
-					}
-					if gitIgnore.MatchesPath(path) {
-						ignoredPaths[abs] = true
-					}
-				}
-			}
-		}
-		for _, path := range paths {
-			abs, absErr := filepath.Abs(path)
-			if absErr != nil {
-				err = absErr
-				return
-			}
-			file, fileErr := os.Stat(path)
-			if fileErr == nil && file.IsDir() {
-				_, subErr := os.Stat(filepath.Join(path, ".gitignore"))
-				if subErr == nil {
-					gitObj, gitObjErr := ignore.CompileIgnoreFile(filepath.Join(path, ".gitignore"))
-					if gitObjErr != nil {
-						err = gitObjErr
-						return
-					}
-					gitWalk(abs, gitObj, ignoredPaths)
-				}
-			}
+		ignoredPaths, err = collectGitIgnoredPaths(ctx, paths)
+		if err != nil {
+			return
 		}
 	}
 	zipRootCounts := make(map[string]int)
 	zipRootUsed := make(map[string]int)
 	if zipfolder {
 		for _, path := range paths {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, 0, err
+			}
 			info, statErr := os.Stat(path)
 			if statErr == nil && info.IsDir() {
 				baseName := filepath.Base(filepath.Clean(path))
@@ -419,18 +407,30 @@ func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []
 		}
 	}
 	for _, fpath := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
 		stat, errStat := os.Lstat(fpath)
 
 		if errStat != nil {
 			err = errStat
 			return
 		}
-
 		absPath, errAbs := filepath.Abs(fpath)
 
 		if errAbs != nil {
 			err = errAbs
 			return
+		}
+		if utils.IsInternalTransferArtifactPath(absPath) {
+			continue
+		}
+		metadata, errMetadata := isGitMetadataPath(absPath, stat)
+		if errMetadata != nil {
+			return nil, nil, 0, errMetadata
+		}
+		if metadata {
+			continue
 		}
 		if stat.IsDir() && zipfolder {
 			sourceDir, errAbs := filepath.Abs(filepath.Clean(fpath))
@@ -447,13 +447,13 @@ func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []
 				if parentName == "." || parentName == string(os.PathSeparator) {
 					parentName = "root"
 				}
-				archiveRoot = parentName + "-" + baseName
+				archiveRoot = fitArchiveRootName(parentName+"-"+baseName, "")
 			}
 			archiveRootKey := strings.ToLower(archiveRoot)
 			if zipRootUsed[archiveRootKey] > 0 {
 				baseRoot := archiveRoot
 				for suffix := 2; ; suffix++ {
-					candidate := fmt.Sprintf("%s-%d", baseRoot, suffix)
+					candidate := fitArchiveRootName(baseRoot, fmt.Sprintf("-%d", suffix))
 					candidateKey := strings.ToLower(candidate)
 					if zipRootUsed[candidateKey] == 0 {
 						archiveRoot = candidate
@@ -467,31 +467,85 @@ func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []
 				continue
 			}
 
-			tmpFile, errTemp := os.CreateTemp(".", archiveRoot+"-*.zip")
+			archivePrefix := archiveRoot
+			if len(archivePrefix) > 220 || !utf8.ValidString(archivePrefix) {
+				archivePrefix = "lt-archive"
+			}
+			tmpFile, errTemp := os.CreateTemp(tempDir, archivePrefix+"-*.zip")
 			if errTemp != nil {
 				return nil, nil, 0, errTemp
 			}
 			dest := tmpFile.Name()
+			tmpInfo, infoErr := tmpFile.Stat()
+			if infoErr != nil {
+				return nil, nil, 0, errors.Join(infoErr, tmpFile.Close())
+			}
+			var packed archivePreviewBuilder
+			packed.add(archiveRoot, true)
+			var filterErr error
 			filter := func(pathName string, info os.FileInfo) bool {
-				if ignoreGit {
-					if absolutePath, absErr := filepath.Abs(pathName); absErr == nil && ignoredPaths[absolutePath] {
-						return true
-					}
+				if isInternalReservation(pathName, info, nil) {
+					return true
+				}
+				if utils.IsInternalTransferArtifactName(info.Name()) {
+					return true
+				}
+				metadata, metadataErr := isGitMetadataPath(pathName, info)
+				if metadataErr != nil {
+					filterErr = errors.Join(filterErr, fmt.Errorf("inspect source metadata %s: %w", pathName, metadataErr))
+					return true
+				}
+				if metadata {
+					return true
+				}
+				absolutePath, absErr := filepath.Abs(pathName)
+				if absErr != nil {
+					filterErr = errors.Join(filterErr, fmt.Errorf("resolve source path %s: %w", pathName, absErr))
+					return true
+				}
+				if _, generated := generatedArchives[absolutePath]; generated || (ignoreGit && ignoredPaths[absolutePath]) {
+					return true
 				}
 				relativePath, relErr := filepath.Rel(sourceDir, pathName)
 				if relErr != nil {
-					return false
+					filterErr = errors.Join(filterErr, fmt.Errorf("resolve archive path %s: %w", pathName, relErr))
+					return true
 				}
 				archivePath := filepath.ToSlash(filepath.Join(archiveRoot, relativePath))
-				return isExcluded(archivePath, exclusions)
+				if isExcluded(archivePath, exclusions) {
+					return true
+				}
+				packed.add(archivePath, info.IsDir())
+				return false
 			}
-			if err := utils.ZipDirectoryToFile(tmpFile, sourceDir, archiveRoot, filter); err != nil {
+			if err := utils.ZipDirectoryToFileWithContext(ctx, tmpFile, sourceDir, archiveRoot, filter, output); err != nil {
 				return nil, nil, 0, err
 			}
-			temporaryFiles = append(temporaryFiles, dest)
 			stat, errStat = os.Lstat(dest)
-			if errStat != nil {
-				err = errStat
+			if errStat != nil || !os.SameFile(tmpInfo, stat) {
+				err = errors.Join(fmt.Errorf("generated archive changed after creation: %s", dest), errStat)
+				return
+			}
+			temporaryFiles = append(temporaryFiles, temporarySourceFile{path: dest, info: stat})
+			temporaryIndex := len(temporaryFiles) - 1
+			if filterErr != nil {
+				return nil, nil, 0, fmt.Errorf("inspect source paths while creating archive: %w", filterErr)
+			}
+			archiveRootHandle, rootErr := os.OpenRoot(filepath.Dir(dest))
+			if rootErr != nil {
+				err = fmt.Errorf("verify generated archive content %s: %w; archive preserved", dest, rootErr)
+				return
+			}
+			archiveHash, hashErr := utils.HashRootFileCtx(ctx, archiveRootHandle, filepath.Base(dest), "xxhash")
+			archiveStat, archiveStatErr := archiveRootHandle.Lstat(filepath.Base(dest))
+			archiveCloseErr := archiveRootHandle.Close()
+			if hashErr == nil {
+				temporaryFiles[temporaryIndex].hash = append([]byte(nil), archiveHash...)
+				temporaryFiles[temporaryIndex].algorithm = "xxhash"
+			}
+			verifyErr := errors.Join(hashErr, archiveStatErr, archiveCloseErr)
+			if verifyErr != nil || !utils.SameFileSnapshot(stat, archiveStat) {
+				err = errors.Join(fmt.Errorf("verify generated archive content %s; archive preserved", dest), verifyErr)
 				return
 			}
 			absPath, errAbs = filepath.Abs(dest)
@@ -499,92 +553,132 @@ func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []
 				err = errAbs
 				return
 			}
+			generatedArchives[absPath] = struct{}{}
 
-			fInfo := FileInfo{
-				Name:         stat.Name(),
-				FolderRemote: "./",
-				FolderSource: filepath.Dir(absPath),
-				Size:         stat.Size(),
-				ModTime:      stat.ModTime(),
-				Mode:         stat.Mode(),
-				TempFile:     true,
-				IsIgnored:    false,
+			sourceParentInfo, sourceInfo, snapshotErr := sourcePathSnapshot(dest, stat)
+			if snapshotErr != nil {
+				return nil, nil, 0, &FileOperationError{Operation: "inspect generated archive", Path: dest, Err: snapshotErr}
 			}
+			fInfo := FileInfo{
+				Name:              stat.Name(),
+				FolderRemote:      "./",
+				FolderSource:      filepath.Dir(absPath),
+				Size:              stat.Size(),
+				ModTime:           stat.ModTime(),
+				Mode:              stat.Mode(),
+				TempFile:          true,
+				IsIgnored:         false,
+				packedPreview:     packed.finish(),
+				sourceInfo:        sourceInfo,
+				sourceParentInfo:  sourceParentInfo,
+				tempContentHash:   append([]byte(nil), archiveHash...),
+				tempHashAlgorithm: "xxhash",
+			}
+			archiveFolders = append(archiveFolders, FileInfo{FolderRemote: archiveRoot})
 			filesInfo = append(filesInfo, fInfo)
 			continue
 		}
 
 		if stat.IsDir() {
-			err = filepath.Walk(absPath,
-				func(pathName string, info os.FileInfo, err error) error {
-					if err != nil {
-						return err
-					}
-					absPathWithSeparator := filepath.Dir(absPath)
-					if !strings.HasSuffix(absPathWithSeparator, string(os.PathSeparator)) {
-						absPathWithSeparator += string(os.PathSeparator)
-					}
-					if strings.HasSuffix(absPathWithSeparator, string(os.PathSeparator)+string(os.PathSeparator)) {
-						absPathWithSeparator = strings.TrimSuffix(absPathWithSeparator, string(os.PathSeparator))
-					}
-					remoteFolder := strings.TrimPrefix(filepath.Dir(pathName), absPathWithSeparator)
-					if !info.IsDir() {
-						fInfo := FileInfo{
-							Name:         info.Name(),
-							FolderRemote: strings.ReplaceAll(remoteFolder, string(os.PathSeparator), "/") + "/",
-							FolderSource: filepath.Dir(pathName),
-							Size:         info.Size(),
-							ModTime:      info.ModTime(),
-							Mode:         info.Mode(),
-							TempFile:     false,
-							IsIgnored:    ignoredPaths[pathName],
-						}
-						if (fInfo.IsIgnored && ignoreGit) || isExcluded(fInfo.FolderRemote+fInfo.Name, exclusions) {
-							return nil
-						} else {
-							filesInfo = append(filesInfo, fInfo)
-						}
-					} else {
-						if ignoredPaths[pathName] {
-							return filepath.SkipDir
-						}
-						isEmptyFolder, _ := isEmptyFolder(pathName)
-						totalNumberFolders++
-						if isEmptyFolder {
-							emptyFolders = append(emptyFolders, FileInfo{
-								// Name: info.Name(),
-								FolderRemote: strings.ReplaceAll(strings.TrimPrefix(pathName,
-									filepath.Dir(absPath)+string(os.PathSeparator)), string(os.PathSeparator), "/") + "/",
-							})
-						}
+			err = walkSourcePath(ctx, absPath, stat, func(pathName string, info, parentInfo os.FileInfo, emptyDirectory bool) error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				metadata, metadataErr := isGitMetadataPath(pathName, info)
+				if metadataErr != nil {
+					return metadataErr
+				}
+				if metadata {
+					if info.IsDir() {
+						return filepath.SkipDir
 					}
 					return nil
-				})
+				}
+				if isInternalReservation(pathName, info, parentInfo) {
+					return nil
+				}
+				if utils.IsInternalTransferArtifactName(filepath.Base(pathName)) {
+					if info.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				absPathWithSeparator := filepath.Dir(absPath)
+				if !strings.HasSuffix(absPathWithSeparator, string(os.PathSeparator)) {
+					absPathWithSeparator += string(os.PathSeparator)
+				}
+				if strings.HasSuffix(absPathWithSeparator, string(os.PathSeparator)+string(os.PathSeparator)) {
+					absPathWithSeparator = strings.TrimSuffix(absPathWithSeparator, string(os.PathSeparator))
+				}
+				remoteFolder := strings.TrimPrefix(filepath.Dir(pathName), absPathWithSeparator)
+				if !info.IsDir() {
+					fInfo := FileInfo{
+						Name:             info.Name(),
+						FolderRemote:     strings.ReplaceAll(remoteFolder, string(os.PathSeparator), "/") + "/",
+						FolderSource:     filepath.Dir(pathName),
+						Size:             info.Size(),
+						ModTime:          info.ModTime(),
+						Mode:             info.Mode(),
+						TempFile:         false,
+						IsIgnored:        ignoredPaths[pathName],
+						sourceInfo:       info,
+						sourceParentInfo: parentInfo,
+					}
+					if (fInfo.IsIgnored && ignoreGit) || isExcluded(fInfo.FolderRemote+fInfo.Name, exclusions) {
+						return nil
+					}
+					if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+						return fmt.Errorf("unsupported file type: %s", pathName)
+					}
+					filesInfo = append(filesInfo, fInfo)
+				} else {
+					remoteDir := strings.ReplaceAll(strings.TrimPrefix(pathName, absPathWithSeparator), string(os.PathSeparator), "/") + "/"
+					if ignoredPaths[pathName] || isExcluded(remoteDir, exclusions) {
+						return filepath.SkipDir
+					}
+					if emptyDirectory {
+						emptyFolders = append(emptyFolders, FileInfo{FolderRemote: remoteDir})
+					}
+				}
+				return nil
+			})
 			if err != nil {
 				return
 			}
-
 		} else {
+			parentInfo, sourceInfo, snapshotErr := sourcePathSnapshot(absPath, stat)
+			if snapshotErr != nil {
+				return nil, nil, 0, &FileOperationError{Operation: "inspect source file", Path: absPath, Err: snapshotErr}
+			}
 			fInfo := FileInfo{
-				Name:         stat.Name(),
-				FolderRemote: "./",
-				FolderSource: filepath.Dir(absPath),
-				Size:         stat.Size(),
-				ModTime:      stat.ModTime(),
-				Mode:         stat.Mode(),
-				TempFile:     false,
-				IsIgnored:    ignoredPaths[absPath],
+				Name:             stat.Name(),
+				FolderRemote:     "./",
+				FolderSource:     filepath.Dir(absPath),
+				Size:             stat.Size(),
+				ModTime:          stat.ModTime(),
+				Mode:             stat.Mode(),
+				TempFile:         false,
+				IsIgnored:        ignoredPaths[absPath],
+				sourceInfo:       sourceInfo,
+				sourceParentInfo: parentInfo,
 			}
 			if (fInfo.IsIgnored && ignoreGit) || isExcluded(fInfo.FolderRemote+fInfo.Name, exclusions) {
 				continue
-			} else {
-				filesInfo = append(filesInfo, fInfo)
 			}
+			if !stat.Mode().IsRegular() && stat.Mode()&os.ModeSymlink == 0 {
+				return nil, nil, 0, fmt.Errorf("unsupported file type: %s", fpath)
+			}
+			filesInfo = append(filesInfo, fInfo)
 		}
 	}
-	if err = validateUniqueOutputPaths(filesInfo); err != nil {
+	outputFolders := append(append([]FileInfo(nil), emptyFolders...), archiveFolders...)
+	if err = validateCollectedOutputPaths(filesInfo, outputFolders); err != nil {
 		return
 	}
+	if err = validateWirePaths(filesInfo, emptyFolders); err != nil {
+		return
+	}
+	totalNumberFolders = countTransferFolders(filesInfo, emptyFolders)
 	completed = true
 	return
 }
@@ -598,56 +692,78 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
 	manifestBudget := maxResumeManifestBytes
 
 	for i, fileInfo := range filesToTransfer {
-		var fullPath string
-		fullPath = fileInfo.FolderSource + string(os.PathSeparator) + fileInfo.Name
-		fullPath = filepath.Clean(fullPath)
-
+		if err := c.ctxErr(); err != nil {
+			return err
+		}
+		fullPath := filepath.Clean(filepath.Join(fileInfo.FolderSource, fileInfo.Name))
 		if len(fileInfo.Name) > c.longestFilename {
 			c.longestFilename = len(fileInfo.Name)
 		}
-
-		if fileInfo.Mode&os.ModeSymlink != 0 {
-			log.Debugf("%s is symlink", fileInfo.Name)
-			symlink, symlinkErr := os.Readlink(fullPath)
-			c.mutex.Lock()
-			c.FilesToTransfer[i].Symlink = symlink
-			symlinkInfo := c.FilesToTransfer[i]
-			c.mutex.Unlock()
-			if symlinkErr != nil {
-				log.Debugf("error getting symlink: %s", symlinkErr.Error())
-			}
-			log.Debugf("%+v", symlinkInfo)
-		}
-
 		if c.Options.HashAlgorithm == "" {
 			c.Options.HashAlgorithm = "xxhash"
 		}
-
-		hash, hashErr := c.stop.hash(fullPath, c.Options.HashAlgorithm, fileInfo.Size > 1e7 && !c.Options.Quiet)
-		if hashErr != nil {
-			return hashErr
-		}
-		var blockSize int64
-		var digests []byte
-		if fileInfo.Mode.IsRegular() {
-			blockSize, digests, err = buildResumeManifest(c.stop.ctx, fullPath, fileInfo.Size, manifestBudget)
+		hash, blockSize, digests, processErr := func() (hash []byte, blockSize int64, digests []byte, retErr error) {
+			root, err := openSourceRoot(fileInfo)
 			if err != nil {
-				return err
+				return nil, 0, nil, err
 			}
-			manifestBudget -= len(digests)
+			defer func() {
+				retErr = errors.Join(retErr, root.Close())
+			}()
+			actual, err := root.Lstat(fileInfo.Name)
+			if err != nil {
+				return nil, 0, nil, &FileOperationError{Operation: "inspect source file", Path: fullPath, Err: err}
+			}
+			if fileInfo.sourceInfo != nil && !utils.SameFileSnapshot(fileInfo.sourceInfo, actual) {
+				return nil, 0, nil, &FileOperationError{Operation: "inspect source file", Path: fullPath, Err: fmt.Errorf("source file changed since selection")}
+			}
+			if err := validateSourceMetadata(fullPath, actual, fileInfo); err != nil {
+				return nil, 0, nil, err
+			}
+			if fileInfo.Mode&os.ModeSymlink != 0 {
+				log.Debugf("%s is symlink", fileInfo.Name)
+				symlink, err := root.Readlink(fileInfo.Name)
+				if err != nil {
+					return nil, 0, nil, &FileOperationError{Operation: "read source symlink", Path: fullPath, Err: err}
+				}
+				c.mutex.Lock()
+				c.FilesToTransfer[i].Symlink = symlink
+				symlinkInfo := c.FilesToTransfer[i]
+				c.mutex.Unlock()
+				log.Debugf("%+v", symlinkInfo)
+			}
+			hash, err = c.stop.hashRootFile(root, fileInfo.Name, c.Options.HashAlgorithm)
+			if err != nil {
+				return nil, 0, nil, &FileOperationError{Operation: "verify source file", Path: fullPath, Err: err}
+			}
+			if fileInfo.Mode.IsRegular() {
+				blockSize, digests, err = buildResumeManifestRoot(c.stop.ctx, root, fileInfo.Name, fileInfo.Size, manifestBudget)
+				if err != nil {
+					return nil, 0, nil, err
+				}
+			}
+			current, err := root.Lstat(fileInfo.Name)
+			if err != nil || !utils.SameFileSnapshot(actual, current) {
+				return nil, 0, nil, errors.Join(&FileOperationError{Operation: "inspect source file", Path: fullPath, Err: fmt.Errorf("source file changed while preparing transfer")}, err)
+			}
+			return hash, blockSize, digests, nil
+		}()
+		if processErr != nil {
+			return processErr
 		}
+		if fileInfo.TempFile {
+			filesInfo[i].tempContentHash = append([]byte(nil), hash...)
+			filesInfo[i].tempHashAlgorithm = c.Options.HashAlgorithm
+		}
+		manifestBudget -= len(digests)
 		c.mutex.Lock()
 		c.FilesToTransfer[i].Hash = hash
 		c.FilesToTransfer[i].ResumeBlockSize = blockSize
 		c.FilesToTransfer[i].ResumeHashes = digests
 		hashedInfo := c.FilesToTransfer[i]
 		c.mutex.Unlock()
-		err = hashErr
-		log.Debugf("hashed %s to %x using %s", fullPath, hash, c.Options.HashAlgorithm)
 		totalFilesSize += fileInfo.Size
-		if err != nil {
-			return
-		}
+		log.Debugf("hashed %s to %x using %s", fullPath, hash, c.Options.HashAlgorithm)
 		log.Debugf("file %d info: %+v", i, hashedInfo)
 		fmt.Fprintf(c.stderr(), "\r                                 ")
 		fmt.Fprintf(c.stderr(), "\rPreparing %d files (%s)", i+1, utils.ByteCountDecimal(totalFilesSize))
@@ -656,7 +772,7 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
 	fname := fmt.Sprintf("%d files", len(c.FilesToTransfer))
 	folderName := fmt.Sprintf("%d folders", c.TotalNumberFolders)
 	if len(c.FilesToTransfer) == 1 {
-		fname = fmt.Sprintf("'%s'", c.FilesToTransfer[0].Name)
+		fname = fmt.Sprintf("'%s'", previewText(c.FilesToTransfer[0].Name, 56))
 	}
 	if strings.HasPrefix(fname, "'croc-stdin-") {
 		fname = "'stdin'"
@@ -1315,21 +1431,14 @@ func (c *Client) sendControlContext(ctx context.Context, m message.Message) erro
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	if err := conn.Connection().SetWriteDeadline(deadline); err != nil {
+	payload, err := message.Encode(c.Key, m)
+	if err != nil {
 		return err
 	}
-	cancelled := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.Connection().SetWriteDeadline(time.Now())
-		close(cancelled)
-	})
-	defer func() {
-		if !stop() {
-			<-cancelled
-		}
-		_ = conn.Connection().SetWriteDeadline(time.Time{})
-	}()
-	err := message.Send(conn, c.Key, m)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = conn.WriteContext(ctx, payload, deadline)
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -1488,7 +1597,7 @@ func (c *Client) transfer() (err error) {
 		for _, file := range c.FilesToTransfer {
 			if file.TempFile {
 				archivePath := filepath.Join(file.FolderSource, file.Name)
-				if removeErr := os.Remove(archivePath); removeErr != nil && !os.IsNotExist(removeErr) {
+				if removeErr := RemoveTemporaryFile(file); removeErr != nil {
 					log.Warnf("could not remove temporary archive %s: %v", archivePath, removeErr)
 				}
 			}
@@ -1543,15 +1652,67 @@ func (c *Client) createEmptyFolder(i int) (err error) {
 	return
 }
 
+func supportedHashAlgorithm(algorithm string) bool {
+	switch algorithm {
+	case "", "imohash", "md5", "xxhash", "highway":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error) {
+	if c.Options.IsSender || c.Step2FileInfoTransferred {
+		return true, fmt.Errorf("invalid transfer approval or duplicate file information")
+	}
+	if len(m.Bytes) > maxSenderManifestBytes {
+		return true, fmt.Errorf("sender manifest exceeds %d bytes", maxSenderManifestBytes)
+	}
+	var senderFields map[string]json.RawMessage
+	if err := json.Unmarshal(m.Bytes, &senderFields); err != nil {
+		return true, fmt.Errorf("invalid sender information: %w", err)
+	}
+	for field := range senderFields {
+		if strings.EqualFold(field, "ask") {
+			return true, fmt.Errorf("unsupported legacy sender approval field")
+		}
+	}
 	var senderInfo SenderInfo
 	err = json.Unmarshal(m.Bytes, &senderInfo)
 	if err != nil {
 		log.Debug(err)
 		return
 	}
+	if len(senderInfo.FilesToTransfer) == 0 && len(senderInfo.EmptyFoldersToTransfer) == 0 {
+		return true, fmt.Errorf("invalid sender information: transfer manifest is empty")
+	}
+	if len(senderInfo.FilesToTransfer)+len(senderInfo.EmptyFoldersToTransfer) > maxSenderManifestEntries {
+		return true, fmt.Errorf("invalid sender information: transfer manifest exceeds %d entries", maxSenderManifestEntries)
+	}
+	if senderInfo.TotalNumberFolders < 0 {
+		return true, fmt.Errorf("invalid sender information: negative folder count")
+	}
+	if !supportedHashAlgorithm(senderInfo.HashAlgorithm) {
+		return true, fmt.Errorf("invalid sender information: unsupported hash algorithm %q", senderInfo.HashAlgorithm)
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	var manifestSize int64
+	for _, file := range senderInfo.FilesToTransfer {
+		if file.Size < 0 || file.Size > maxInt64-manifestSize {
+			return true, fmt.Errorf("invalid sender information: file sizes exceed the supported range")
+		}
+		manifestSize += file.Size
+	}
 	if err := sanitizeSenderPaths(senderInfo.FilesToTransfer, senderInfo.EmptyFoldersToTransfer); err != nil {
-		return true, err
+		return true, &FileOperationError{Operation: "validate transfer manifest", Path: ".", Err: err}
+	}
+	senderInfo.TotalNumberFolders = countTransferFolders(senderInfo.FilesToTransfer, senderInfo.EmptyFoldersToTransfer)
+	if !senderInfo.SendingText {
+		for _, file := range senderInfo.FilesToTransfer {
+			if file.TempFile && file.Size > c.Options.MaxArchiveBytes {
+				return true, &FileOperationError{Operation: "validate archive size", Path: file.Name, Err: fmt.Errorf("archive exceeds configured compressed size limit: %d bytes, limit is %d bytes", file.Size, c.Options.MaxArchiveBytes)}
+			}
+		}
 	}
 	c.Options.SendingText = senderInfo.SendingText
 	c.Options.NoCompress = senderInfo.NoCompress
@@ -1577,16 +1738,10 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 	if c.Options.SendingText {
 		c.Options.Stdout = true
 	}
-	if c.Options.Stdout {
-		if err := c.prepareStdout(); err != nil {
-			return true, err
-		}
-	}
-
 	fname := fmt.Sprintf("%d files", len(c.FilesToTransfer))
 	folderName := fmt.Sprintf("%d folders", c.TotalNumberFolders)
 	if len(c.FilesToTransfer) == 1 {
-		fname = fmt.Sprintf("'%s'", c.FilesToTransfer[0].Name)
+		fname = fmt.Sprintf("'%s'", previewText(c.FilesToTransfer[0].Name, 56))
 	}
 	totalSize := int64(0)
 	for i, fi := range c.FilesToTransfer {
@@ -1601,43 +1756,80 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 			}
 		}
 	}
-	// check the totalSize does not exceed disk space
-	// usage := diskusage.NewDiskUsage(".")
-	// if usage.Available() < uint64(totalSize) {
-	// 	return true, fmt.Errorf("not enough disk space")
-	// }
 
-	// c.spinner.Stop()
 	action := "Accept"
 	if c.Options.SendingText {
 		action = "Display"
 		fname = "text message"
 	}
-	if !c.Options.NoPrompt || c.Options.Ask || senderInfo.Ask {
-		if c.Options.Ask || senderInfo.Ask {
+	if !c.Options.NoPrompt || c.Options.Ask {
+		if c.Options.Ask {
 			machID, _ := machineid.ID()
-			fmt.Fprintf(c.stderr(), "\rYour machine id is '%s'.\n%s %s (%s) from '%s'? (Y/n) ", machID, action, fname, utils.ByteCountDecimal(totalSize), senderInfo.MachineID)
-		} else {
-			if c.TotalNumberFolders > 0 {
-				fmt.Fprintf(c.stderr(), "\r%s %s and %s (%s)? (Y/n) ", action, fname, folderName, utils.ByteCountDecimal(totalSize))
-			} else {
-				fmt.Fprintf(c.stderr(), "\r%s %s (%s)? (Y/n) ", action, fname, utils.ByteCountDecimal(totalSize))
+			preview := buildTransferPreview(c.FilesToTransfer, c.EmptyFoldersToTransfer, c.TotalNumberFolders)
+			if preview.Archives > 0 && senderInfo.Preview != nil {
+				packed := *senderInfo.Preview
+				packed.Archives = preview.Archives
+				packed.Bytes = preview.Bytes
+				packed.Unverified = true
+				if len(packed.Entries) > maxPreviewRows {
+					packed.Entries = packed.Entries[:maxPreviewRows]
+				}
+				packed.Files = min(max(0, packed.Files), maxSenderManifestEntries)
+				packed.Folders = min(max(0, packed.Folders), maxSenderManifestEntries-packed.Files)
+				preview = packed
 			}
+			fmt.Fprintf(os.Stderr, "Your machine id is '%s'.\n", previewText(machID, 56))
+			writeTransferPreview(os.Stderr, preview, c.Options.SendingText, approvalPreviewWidth())
+			fmt.Fprintf(os.Stderr, "%s from machine '%s'? (Y/n) ", action, previewText(senderInfo.MachineID, 56))
+		} else if c.TotalNumberFolders > 0 {
+			fmt.Fprintf(os.Stderr, "\r%s %s and %s (%s)? (Y/n) ", action, fname, folderName, utils.ByteCountDecimal(totalSize))
+		} else {
+			fmt.Fprintf(os.Stderr, "\r%s %s (%s)? (Y/n) ", action, fname, utils.ByteCountDecimal(totalSize))
 		}
-		input, inputErr := utils.ReadInput("")
+		input, inputErr := utils.ReadInputContext(c.stop.ctx, "")
+		if err := c.ctxErr(); err != nil {
+			return true, err
+		}
 		choice := strings.ToLower(input)
 		if inputErr != nil || (choice != "" && choice != "y" && choice != "yes") {
-			err = c.sendControl(message.Message{
-				Type:    message.TypeError,
-				Message: "refusing files",
-			})
-			if err != nil {
-				return false, err
-			}
-			return true, fmt.Errorf("refused files")
+			return true, c.rejectApproval(fmt.Errorf("refused files"), "refusing files")
 		}
 	} else {
 		fmt.Fprintf(c.stderr(), "\rReceiving %s (%s) \n", fname, utils.ByteCountDecimal(totalSize))
+	}
+	if senderInfo.SenderApprovalRequired {
+		c.awaitingSenderApproval = true
+		c.mutex.Lock()
+		c.Step2FileInfoTransferred = true
+		c.mutex.Unlock()
+		machID, _ := machineid.ID()
+		request, err := json.Marshal(RemoteFileRequest{MachineID: machID, ApprovalOnly: true})
+		if err != nil {
+			return true, err
+		}
+		if err := c.sendControl(message.Message{Type: message.TypeRecipientReady, Bytes: request}); err != nil {
+			return true, err
+		}
+		return false, nil
+	}
+	return c.acceptFileInfo()
+}
+func (c *Client) acceptFileInfo() (done bool, err error) {
+	if c.Options.Stdout {
+		if err := c.prepareStdout(); err != nil {
+			return true, err
+		}
+	}
+	if !c.Options.Stdout {
+		if err := c.resolveCaseConflicts(); err != nil {
+			return true, err
+		}
+		if err := c.validateReceiveDestinations(); err != nil {
+			return true, err
+		}
+		if err := c.prepareArchiveStaging(); err != nil {
+			return true, err
+		}
 	}
 	fmt.Fprintf(c.stderr(), "\nReceiving (<-%s)\n", c.ExternalIPConnected)
 
@@ -1694,10 +1886,10 @@ func (c *Client) processMessagePake(m message.Message) (err error) {
 
 		// generate salt and send it back to recipient
 		log.Debug("generating salt")
-		salt = make([]byte, 8)
-		if _, rerr := rand.Read(salt); err != nil {
-			log.Errorf("can't generate random numbers: %v", rerr)
-			return
+		salt, err = generatePAKESalt(rand.Reader)
+		if err != nil {
+			log.Error(err)
+			return err
 		}
 		log.Debug("sender sending pake+salt")
 		err = c.sendControl(message.Message{
@@ -1834,6 +2026,10 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
 	return
 }
 
+func (c *Client) senderApprovalMatches(machineID string) bool {
+	return c.senderApproved && machineID != "" && c.senderApprovedMachineID == machineID
+}
+
 func (c *Client) processMessage(payload []byte) (done bool, err error) {
 	m, err := message.Decode(c.Key, payload)
 	if err != nil {
@@ -1854,9 +2050,18 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 	switch m.Type {
 	case message.TypeFinished:
 		if c.Options.IsSender {
+			if !c.Step2FileInfoTransferred || (c.Options.Ask && !c.senderApproved) {
+				return true, fmt.Errorf("invalid transfer approval: receiver finished before approval")
+			}
+			if err := c.withReceiverHeartbeat(c.validateSourceFiles); err != nil {
+				return true, err
+			}
 			err = c.sendControl(message.Message{Type: message.TypeFinished})
 		} else if !c.recipientFinishedLocally {
 			return true, fmt.Errorf("sender finished before the receiver completed")
+		}
+		if !c.Options.IsSender {
+			c.commitDestinations()
 		}
 		done = true
 		c.mutex.Lock()
@@ -1872,11 +2077,10 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 	case message.TypeExternalIP:
 		done, err = c.processExternalIP(m)
 	case message.TypeError:
-		// c.spinner.Stop()
 		log.Trace("Peer initiates interruption of my loops and goroutines")
-		c.stop.Cancel()
-		fmt.Print("\r")
 		err = fmt.Errorf("peer error: %s", m.Message)
+		c.recordTransferError(err)
+		c.stop.Cancel()
 		return true, err
 	case message.TypeProgress:
 		if c.Options.IsSender && m.Num > 0 {
@@ -1889,11 +2093,58 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 		}
 	case message.TypeFileInfo:
 		done, err = c.processMessageFileInfo(m)
+	case message.TypeApprovalAccepted:
+		if c.Options.IsSender || !c.awaitingSenderApproval {
+			return true, fmt.Errorf("unexpected sender approval acknowledgement")
+		}
+		c.awaitingSenderApproval = false
+		done, err = c.acceptFileInfo()
 	case message.TypeRecipientReady:
-		var remoteFile RemoteFileRequest
-		err = json.Unmarshal(m.Bytes, &remoteFile)
+		remoteFile, requestErr := decodeRemoteFileRequest(m.Bytes)
+		err = requestErr
 		if err != nil {
 			return
+		}
+		if remoteFile.ApprovalOnly {
+			if !c.Options.IsSender || !c.Options.Ask || !c.Step2FileInfoTransferred || c.Step3RecipientRequestFile {
+				return true, fmt.Errorf("invalid sender approval request")
+			}
+			if remoteFile.MachineID == "" {
+				return true, fmt.Errorf("recipient machine identity is missing")
+			}
+			if c.senderApproved {
+				if !c.senderApprovalMatches(remoteFile.MachineID) {
+					return true, fmt.Errorf("sender approval belongs to another receiver")
+				}
+				if err := c.validateSourceFiles(); err != nil {
+					return true, c.rejectApproval(err, "local file operation failed")
+				}
+				return false, c.sendControl(message.Message{Type: message.TypeApprovalAccepted})
+			}
+			writeTransferPreview(os.Stderr, c.approvalPreview, c.Options.SendingText, approvalPreviewWidth())
+			fmt.Fprintf(os.Stderr, "Send to machine '%s'? (Y/n) ", previewText(remoteFile.MachineID, 56))
+			input, inputErr := utils.ReadInputContext(c.stop.ctx, "")
+			if err := c.ctxErr(); err != nil {
+				return true, err
+			}
+			choice := strings.ToLower(input)
+			if inputErr != nil || (choice != "" && choice != "y" && choice != "yes") {
+				return true, c.rejectApproval(fmt.Errorf("refused files"), "refusing files")
+			}
+			if err := c.validateSourceFiles(); err != nil {
+				return true, c.rejectApproval(err, "local file operation failed")
+			}
+			c.senderApproved = true
+			c.senderApprovedMachineID = remoteFile.MachineID
+			err = c.sendControl(message.Message{Type: message.TypeApprovalAccepted})
+			if err != nil {
+				c.senderApproved = false
+				c.senderApprovedMachineID = ""
+			}
+			return false, err
+		}
+		if c.Options.Ask && !c.senderApprovalMatches(remoteFile.MachineID) {
+			return true, fmt.Errorf("recipient requested files before sender approval")
 		}
 		if err := c.validateFileRequest(remoteFile); err != nil {
 			return true, err
@@ -1904,19 +2155,6 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 		c.Step3RecipientRequestFile = true
 		c.mutex.Unlock()
 		log.Debugf("current file chunk ranges: %+v", remoteFile.CurrentFileChunkRanges)
-
-		if c.Options.Ask {
-			fmt.Fprintf(c.stderr(), "Send to machine '%s'? (Y/n) ", remoteFile.MachineID)
-			input, inputErr := utils.ReadInput("")
-			choice := strings.ToLower(input)
-			if inputErr != nil || (choice != "" && choice != "y" && choice != "yes") {
-				err = c.sendControl(message.Message{
-					Type:    message.TypeError,
-					Message: "refusing files",
-				})
-				return true, errors.Join(fmt.Errorf("refused files"), err)
-			}
-		}
 	case message.TypeCloseSender:
 		c.sendWG.Wait()
 		c.mutex.Lock()
@@ -1928,10 +2166,7 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 		c.Step3RecipientRequestFile = false
 		c.mutex.Unlock()
 		log.Debug("sending close-recipient")
-		err = c.sendControl(message.Message{
-			Type: message.TypeCloseRecipient,
-		})
-		// Expect TypeFinished next; do not hang forever if it never arrives.
+		err = c.sendControl(message.Message{Type: message.TypeCloseRecipient})
 		c.armFinishHandshakeWatchdog()
 	case message.TypeCloseRecipient:
 		c.mutex.Lock()
@@ -1955,15 +2190,21 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 	if c.Options.IsSender && c.Step1ChannelSecured && !c.Step2FileInfoTransferred {
 		var b []byte
 		machID, _ := machineid.ID()
+		c.approvalPreview = buildTransferPreview(c.FilesToTransfer, c.EmptyFoldersToTransfer, c.TotalNumberFolders)
+		var packedPreview *transferPreview
+		if c.approvalPreview.Archives > 0 {
+			packedPreview = &c.approvalPreview
+		}
 		b, err = json.Marshal(SenderInfo{
 			FilesToTransfer:        c.FilesToTransfer,
 			EmptyFoldersToTransfer: c.EmptyFoldersToTransfer,
 			MachineID:              machID,
-			Ask:                    c.Options.Ask,
+			SenderApprovalRequired: c.Options.Ask,
 			TotalNumberFolders:     c.TotalNumberFolders,
 			SendingText:            c.Options.SendingText,
 			NoCompress:             c.Options.NoCompress,
 			HashAlgorithm:          c.Options.HashAlgorithm,
+			Preview:                packedPreview,
 		})
 		if err != nil {
 			log.Error(err)
@@ -1984,90 +2225,106 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 	return
 }
 
-func (c *Client) recipientInitializeFile() (err error) {
+func (c *Client) recipientInitializeFile(expected os.FileInfo) error {
 	log.Debugf("working on file %d", c.FilesToTransferCurrentNum)
 	fileInfo := c.FilesToTransfer[c.FilesToTransferCurrentNum]
 	pathToFile := filepath.Join(fileInfo.FolderRemote, fileInfo.Name)
-	root, err := os.OpenRoot(".")
+	root, err := c.receiveRoot()
 	if err != nil {
 		return &FileOperationError{Operation: "open output directory", Path: ".", Err: err}
 	}
 	defer root.Close()
 
+	if err := c.validateReceiveFile(root, pathToFile); err != nil {
+		return err
+	}
 	folderForFile, _ := filepath.Split(pathToFile)
 	if folderForFile != "" && folderForFile != "." {
 		if err := root.MkdirAll(folderForFile, os.ModePerm); err != nil {
 			return &FileOperationError{Operation: "create directory", Path: folderForFile, Err: err}
 		}
 	}
-	if existing, statErr := root.Lstat(pathToFile); statErr == nil {
-		if existing.Mode()&os.ModeSymlink != 0 {
-			if err := root.Remove(pathToFile); err != nil {
-				return &FileOperationError{Operation: "remove existing symlink", Path: pathToFile, Err: err}
-			}
+	if err := utils.CheckDestinationSnapshot(root, pathToFile, expected); err != nil {
+		return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: err}
+	}
+	overwrite := c.Options.Overwrite && !c.autoResumeAllowed(fileInfo)
+	if expected != nil && expected.Mode()&os.ModeSymlink != 0 {
+		if err := root.Remove(pathToFile); err != nil {
+			return &FileOperationError{Operation: "remove existing symlink", Path: pathToFile, Err: err}
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: statErr}
+		expected = nil
 	}
 
-	overwrite := c.Options.Overwrite && !c.autoResumeAllowed(fileInfo)
-	openFlags := os.O_WRONLY
-	if overwrite {
-		openFlags |= os.O_TRUNC
+	flags := os.O_WRONLY
+	if expected == nil {
+		flags |= os.O_CREATE | os.O_EXCL
 	}
-	var errOpen error
-	c.CurrentFile, errOpen = root.OpenFile(pathToFile, openFlags, 0o666)
-	truncate := false
-	c.CurrentFileChunkRanges = []int64{}
-	if errOpen == nil {
-		stat, statErr := c.CurrentFile.Stat()
-		if statErr != nil {
-			fileErr := &FileOperationError{Operation: "stat file", Path: pathToFile, Err: statErr}
-			closeErr := c.fileOps.closeFile(c.CurrentFile, pathToFile)
-			c.CurrentFile = nil
-			if closeErr != nil {
-				return errors.Join(fileErr, closeErr)
-			}
-			return fileErr
+	file, err := root.OpenFile(pathToFile, flags, 0o666)
+	if err != nil {
+		return &FileOperationError{Operation: "open output file", Path: pathToFile, Err: err}
+	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = file.Close()
 		}
-		truncate = overwrite || stat.Size() != fileInfo.Size
-		if !truncate {
-			existing, openErr := root.Open(pathToFile)
-			if openErr != nil {
-				return &FileOperationError{Operation: "read resume file", Path: pathToFile, Err: openErr}
+	}()
+	stat, err := file.Stat()
+	if err != nil {
+		return &FileOperationError{Operation: "stat file", Path: pathToFile, Err: err}
+	}
+	if !stat.Mode().IsRegular() || (expected != nil && !utils.SameFileSnapshot(expected, stat)) {
+		return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: fmt.Errorf("destination changed during transfer")}
+	}
+	if len(fileInfo.approvedDestinationHash) > 0 {
+		if err := c.verifyApprovedDestination(root, pathToFile, expected, fileInfo.approvedDestinationHash); err != nil {
+			return err
+		}
+		c.FilesToTransfer[c.FilesToTransferCurrentNum].approvedDestinationHash = nil
+	}
+	c.CurrentFileChunkRanges = []int64{}
+	if expected == nil || overwrite || stat.Size() != fileInfo.Size {
+		if overwrite {
+			if err := file.Truncate(0); err != nil {
+				return &FileOperationError{Operation: "truncate file", Path: pathToFile, Err: err}
 			}
-			ranges, rangeErr := verifiedMissingRanges(c.stop.ctx, existing, fileInfo)
-			closeErr := existing.Close()
-			if err := errors.Join(rangeErr, closeErr); err != nil {
-				return &FileOperationError{Operation: "verify resume file", Path: pathToFile, Err: err}
-			}
-			c.CurrentFileChunkRanges = ranges
+		}
+		if err := file.Truncate(fileInfo.Size); err != nil {
+			return &FileOperationError{Operation: "truncate file", Path: pathToFile, Err: err}
 		}
 	} else {
-		c.CurrentFile, errOpen = root.OpenFile(pathToFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o666)
-		if errOpen != nil {
-			return &FileOperationError{Operation: "create file", Path: pathToFile, Err: errOpen}
+		existing, err := root.Open(pathToFile)
+		if err != nil {
+			return &FileOperationError{Operation: "read resume file", Path: pathToFile, Err: err}
 		}
-		if errChmod := root.Chmod(pathToFile, fileInfo.Mode.Perm()); errChmod != nil {
-			log.Error(errChmod)
+		existingInfo, statErr := existing.Stat()
+		if statErr != nil || !utils.SameFileSnapshot(stat, existingInfo) {
+			return &FileOperationError{Operation: "inspect resume file", Path: pathToFile, Err: errors.Join(fmt.Errorf("destination changed during transfer"), statErr, existing.Close())}
 		}
-		truncate = true
+		var ranges []int64
+		rangeErr := c.withReceiverHeartbeat(func() error {
+			var err error
+			ranges, err = verifiedMissingRanges(c.stop.ctx, existing, fileInfo)
+			return err
+		})
+		if err := errors.Join(rangeErr, existing.Close()); err != nil {
+			return &FileOperationError{Operation: "verify resume file", Path: pathToFile, Err: err}
+		}
+		if err := utils.CheckDestinationSnapshot(root, pathToFile, stat); err != nil {
+			return &FileOperationError{Operation: "inspect resume file", Path: pathToFile, Err: err}
+		}
+		c.CurrentFileChunkRanges = ranges
 	}
-	if truncate {
-		if err := c.CurrentFile.Truncate(fileInfo.Size); err != nil {
-			fileErr := &FileOperationError{Operation: "truncate file", Path: pathToFile, Err: err}
-			closeErr := c.fileOps.closeFile(c.CurrentFile, pathToFile)
-			c.CurrentFile = nil
-			if closeErr != nil {
-				return errors.Join(fileErr, closeErr)
-			}
-			return fileErr
-		}
+	info, err := file.Stat()
+	if err != nil {
+		return &FileOperationError{Operation: "stat file", Path: pathToFile, Err: err}
 	}
-	c.Options.ResumeState.started(fileInfo)
-	return
+	c.CurrentFile = file
+	c.Options.ResumeState.started(fileInfo, info)
+	initialized = true
+	return nil
 }
-func (c *Client) recipientGetFileReady(finished bool) (err error) {
+func (c *Client) recipientGetFileReady(finished bool, expected os.FileInfo) (err error) {
 	if finished {
 		log.Debug("finished")
 		if err := c.withReceiverHeartbeat(c.finalizeRecipient); err != nil {
@@ -2085,7 +2342,7 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		return
 	}
 
-	err = c.recipientInitializeFile()
+	err = c.recipientInitializeFile(expected)
 	if err != nil {
 		return
 	}
@@ -2122,6 +2379,7 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 	if err != nil {
 		return
 	}
+	c.stop.setIdleTimeout(60 * time.Second)
 	c.stop.setIdleActive(true)
 	c.Step3RecipientRequestFile = true
 	return
@@ -2157,23 +2415,34 @@ func existingTargetMatchesPayload(root *os.Root, pathToFile string, fileInfo Fil
 	}
 	return existing.Mode().IsRegular() && existing.Size() == 0
 }
-func (c *Client) createEmptyFileAndFinish(fileInfo FileInfo, i int) (err error) {
+func (c *Client) createEmptyFileAndFinish(fileInfo FileInfo, i int, expected os.FileInfo) (err error) {
 	log.Debugf("touching file with folder / name")
-	root, err := os.OpenRoot(".")
+	root, err := c.receiveRoot()
 	if err != nil {
 		return &FileOperationError{Operation: "open output directory", Path: ".", Err: err}
 	}
 	defer root.Close()
+	if err := c.validateReceiveFile(root, filepath.Join(fileInfo.FolderRemote, fileInfo.Name)); err != nil {
+		return err
+	}
 	if err := root.MkdirAll(fileInfo.FolderRemote, os.ModePerm); err != nil {
 		return &FileOperationError{Operation: "create directory", Path: fileInfo.FolderRemote, Err: err}
 	}
 	pathToFile := filepath.Join(fileInfo.FolderRemote, fileInfo.Name)
-	if _, err := root.Lstat(pathToFile); err == nil {
+	if err := utils.CheckDestinationSnapshot(root, pathToFile, expected); err != nil {
+		return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: err}
+	}
+	if err := c.verifyApprovedDestination(root, pathToFile, expected, fileInfo.approvedDestinationHash); err != nil {
+		return err
+	}
+	c.FilesToTransfer[i].approvedDestinationHash = nil
+	if expected != nil {
+		if err := utils.ValidateExistingFileType(expected); err != nil {
+			return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: err}
+		}
 		if err := root.Remove(pathToFile); err != nil {
 			return &FileOperationError{Operation: "remove existing path", Path: pathToFile, Err: err}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return &FileOperationError{Operation: "inspect existing path", Path: pathToFile, Err: err}
 	}
 	if fileInfo.Symlink != "" {
 		log.Debug("creating symlink")
@@ -2181,7 +2450,7 @@ func (c *Client) createEmptyFileAndFinish(fileInfo FileInfo, i int) (err error) 
 			return &FileOperationError{Operation: "create symlink", Path: pathToFile, Err: err}
 		}
 	} else {
-		emptyFile, errCreate := root.OpenFile(pathToFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o666)
+		emptyFile, errCreate := root.OpenFile(pathToFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 		if errCreate != nil {
 			return &FileOperationError{Operation: "create file", Path: pathToFile, Err: errCreate}
 		}
@@ -2214,16 +2483,17 @@ func (c *Client) createEmptyFileAndFinish(fileInfo FileInfo, i int) (err error) 
 }
 
 func (c *Client) updateIfRecipientHasFileInfo() (err error) {
-	if c.Options.IsSender || c.recipientFinishedLocally || !c.Step2FileInfoTransferred || c.Step3RecipientRequestFile {
+	if c.Options.IsSender || c.recipientFinishedLocally || c.awaitingSenderApproval || !c.Step2FileInfoTransferred || c.Step3RecipientRequestFile {
 		return
 	}
-	root, err := os.OpenRoot(".")
+	root, err := c.receiveRoot()
 	if err != nil {
 		return &FileOperationError{Operation: "open output directory", Path: ".", Err: err}
 	}
 	defer root.Close()
 
 	finished := true
+	var expected os.FileInfo
 	for i, fileInfo := range c.FilesToTransfer {
 		if c.fileFinished(i) {
 			continue
@@ -2234,34 +2504,67 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 		log.Debugf("checking %+v", fileInfo)
 		pathToFile := filepath.Join(fileInfo.FolderRemote, fileInfo.Name)
 		recipientFileInfo, errRecipientFile := root.Lstat(pathToFile)
+		if err := c.validateReceiveFile(root, pathToFile); err != nil {
+			return err
+		}
+		if errRecipientFile == nil {
+			if err := utils.ValidateExistingFileType(recipientFileInfo); err != nil {
+				return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: err}
+			}
+		} else if !os.IsNotExist(errRecipientFile) {
+			return &FileOperationError{Operation: "inspect file", Path: pathToFile, Err: errRecipientFile}
+		}
 		var errHash error
 		var fileHash []byte
-		if errRecipientFile == nil && recipientFileInfo.Mode().IsRegular() && recipientFileInfo.Size() == fileInfo.Size {
-			fileHash, errHash = utils.HashFile(pathToFile, c.Options.HashAlgorithm)
+		if errRecipientFile == nil && recipientFileInfo.Mode().IsRegular() && (recipientFileInfo.Size() == fileInfo.Size || !c.Options.Overwrite) {
+			if err := c.withReceiverHeartbeat(func() error {
+				fileHash, errHash = c.stop.hashRootFile(root, pathToFile, c.Options.HashAlgorithm)
+				return c.stop.ctx.Err()
+			}); err != nil {
+				return err
+			}
 		}
 		if fileInfo.Size == 0 || fileInfo.Symlink != "" {
+			if errRecipientFile == nil && existingTargetMatchesPayload(root, pathToFile, fileInfo, recipientFileInfo) {
+				if err := c.markFileFinished(i, recipientFileInfo); err != nil {
+					return err
+				}
+				c.numberOfTransferredFiles++
+				continue
+			}
 			if errRecipientFile == nil && !c.Options.Overwrite {
 				if !existingTargetMatchesPayload(root, pathToFile, fileInfo, recipientFileInfo) {
 					log.Debug("asking to overwrite")
 					shouldOverwrite := false
+					prompted := false
 					if c.autoResumeAllowed(fileInfo) {
 						shouldOverwrite = true
 					} else {
+						prompted = true
 						prompt := fmt.Sprintf("\nOverwrite '%s'? (y/N) (use --overwrite to omit) ", pathToFile)
-						choice := strings.ToLower(utils.GetInput(prompt))
-						shouldOverwrite = choice == "y" || choice == "yes"
+						input, inputErr := c.readOverwriteInput(prompt)
+						if err := c.ctxErr(); err != nil {
+							return err
+						}
+						choice := strings.ToLower(input)
+						shouldOverwrite = inputErr == nil && (choice == "y" || choice == "yes")
 					}
 					if !shouldOverwrite {
 						fmt.Fprintf(c.stderr(), "Skipping '%s'\n", pathToFile)
 						continue
 					}
+					if prompted && len(fileHash) > 0 {
+						fileInfo.approvedDestinationHash = append([]byte(nil), fileHash...)
+					}
 				}
 			}
-			err = c.createEmptyFileAndFinish(fileInfo, i)
+			err = c.createEmptyFileAndFinish(fileInfo, i, recipientFileInfo)
 			if err != nil {
 				return
 			}
-			c.markFileFinished(i)
+			if err := c.markFileFinished(i, nil); err != nil {
+				return err
+			}
 			c.numberOfTransferredFiles++
 			continue
 		}
@@ -2275,8 +2578,16 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 				percentDone := float64(0)
 				if recipientFileInfo.Mode().IsRegular() && recipientFileInfo.Size() == fileInfo.Size {
 					if existing, openErr := root.Open(pathToFile); openErr == nil {
-						ranges, rangeErr := verifiedMissingRanges(c.stop.ctx, existing, fileInfo)
+						var ranges []int64
+						rangeErr := c.withReceiverHeartbeat(func() error {
+							var err error
+							ranges, err = verifiedMissingRanges(c.stop.ctx, existing, fileInfo)
+							return err
+						})
 						existing.Close()
+						if err := c.stop.ctx.Err(); err != nil {
+							return err
+						}
 						if rangeErr == nil && len(ranges) > 1 {
 							var missing int64
 							for j := 2; j < len(ranges); j += 2 {
@@ -2288,41 +2599,49 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 				}
 				log.Debug("asking to overwrite")
 				shouldResume := false
+				prompted := false
 				if c.autoResumeAllowed(fileInfo) {
 					shouldResume = true
 					fmt.Fprintf(c.stderr(), "\rResuming '%s' (%2.1f%%)\n", pathToFile, percentDone)
 				} else {
+					prompted = true
 					prompt := fmt.Sprintf("\nOverwrite '%s'? (y/N) (use --overwrite to omit) ", pathToFile)
 					if percentDone < 99 {
 						prompt = fmt.Sprintf("\nResume '%s' (%2.1f%%)? (y/N)   (use --overwrite to omit) ", pathToFile, percentDone)
 					}
-					choice := strings.ToLower(utils.GetInput(prompt))
-					shouldResume = choice == "y" || choice == "yes"
+					input, inputErr := c.readOverwriteInput(prompt)
+					if err := c.ctxErr(); err != nil {
+						return err
+					}
+					choice := strings.ToLower(input)
+					shouldResume = inputErr == nil && (choice == "y" || choice == "yes")
 				}
 				if !shouldResume {
 					fmt.Fprintf(c.stderr(), "Skipping '%s'\n", pathToFile)
 					continue
 				}
-			}
-		} else {
-			c.markFileFinished(i)
-			log.Debugf("hashes are equal %x == %x", fileHash, fileInfo.Hash)
-			if !fileInfo.ModTime.IsZero() {
-				if err := root.Chtimes(pathToFile, fileInfo.ModTime, fileInfo.ModTime); err != nil {
-					log.Warnf("chtimes %v: %v", fileInfo.ModTime, err)
-				} else {
-					log.Debugf("chtimes %v", fileInfo.ModTime)
+				if prompted && len(fileHash) > 0 {
+					c.FilesToTransfer[i].approvedDestinationHash = append([]byte(nil), fileHash...)
 				}
 			}
+		} else {
+			if err := c.markFileFinished(i, recipientFileInfo); err != nil {
+				return err
+			}
+			log.Debugf("hashes are equal %x == %x", fileHash, fileInfo.Hash)
 		}
 		if errHash != nil {
 			log.Debug(errHash)
 		}
 		if errHash != nil || !bytes.Equal(fileHash, fileInfo.Hash) {
 			finished = false
+			expected = recipientFileInfo
 			c.FilesToTransferCurrentNum = i
 			c.numberOfTransferredFiles++
 			newFolder, _ := filepath.Split(fileInfo.FolderRemote)
+			if fileInfo.TempFile {
+				newFolder = "./"
+			}
 			if newFolder != c.LastFolder && len(c.FilesToTransfer) > 0 && !c.Options.SendingText && newFolder != "./" {
 				fmt.Fprintf(c.stderr(), "\r%s\n", newFolder)
 			}
@@ -2330,7 +2649,7 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 			break
 		}
 	}
-	err = c.recipientGetFileReady(finished)
+	err = c.recipientGetFileReady(finished, expected)
 	return
 }
 func (c *Client) fmtPrintUpdate() {
@@ -2355,6 +2674,7 @@ func (c *Client) updateState() (err error) {
 
 	if c.Options.IsSender && c.Step3RecipientRequestFile && !c.Step4FileTransferred {
 		log.Debug("start sending data!")
+		c.stop.setIdleTimeout(60 * time.Second)
 		c.stop.setIdleActive(true)
 
 		if !c.firstSend {
@@ -2392,15 +2712,26 @@ func (c *Client) updateState() (err error) {
 		c.TotalSent = 0
 		c.CurrentFileIsClosed = false
 		log.Debug("beginning sending comms")
-		pathToFile := path.Join(
-			c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderSource,
-			c.FilesToTransfer[c.FilesToTransferCurrentNum].Name,
-		)
-		c.fread, err = os.Open(pathToFile)
-		c.numfinished = 0
-		if err != nil {
-			return
+		pathToFile := filepath.Join(c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderSource, c.FilesToTransfer[c.FilesToTransferCurrentNum].Name)
+		fileInfo := c.FilesToTransfer[c.FilesToTransferCurrentNum]
+		if err := validateSourcePath(pathToFile, fileInfo); err != nil {
+			return err
 		}
+		root, rootErr := openSourceRoot(fileInfo)
+		if rootErr != nil {
+			return rootErr
+		}
+		file, openErr := root.Open(fileInfo.Name)
+		rootCloseErr := root.Close()
+		if openErr != nil || rootCloseErr != nil {
+			return &FileOperationError{Operation: "open source file", Path: pathToFile, Err: errors.Join(openErr, rootCloseErr)}
+		}
+		if err := validateOpenSource(file, fileInfo); err != nil {
+			file.Close()
+			return err
+		}
+		c.fread = file
+		c.numfinished = 0
 		c.sendWG.Add(len(c.Options.RelayPorts))
 		for i := 0; i < len(c.Options.RelayPorts); i++ {
 			log.Debugf("starting sending over comm %d", i)
@@ -2469,17 +2800,18 @@ func (c *Client) receiveData(i int) {
 
 		data, err = crypt.Decrypt(data, c.Key)
 		if err != nil {
-			panic(err)
+			c.abortTransferWithProtocolError(fmt.Errorf("invalid data frame: decrypt: %w", err))
+			return
 		}
 		if !c.Options.NoCompress {
 			data, err = compress.DecompressLimited(data, models.TCP_BUFFER_SIZE/2+8)
 			if err != nil {
-				c.abortTransfer("invalid data frame: %v", err)
+				c.abortTransferWithProtocolError(fmt.Errorf("invalid data frame: %w", err))
 				return
 			}
 		}
 		if len(data) < 8 || len(data) > models.TCP_BUFFER_SIZE/2+8 {
-			c.abortTransfer("invalid data frame size: %d", len(data))
+			c.abortTransferWithProtocolError(fmt.Errorf("invalid data frame size: %d", len(data)))
 			return
 		}
 
@@ -2500,6 +2832,7 @@ func (c *Client) receiveData(i int) {
 		if err := c.ctxErr(); err != nil {
 			c.CurrentFileIsClosed = true
 			filePath := path.Join(c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote, c.FilesToTransfer[c.FilesToTransferCurrentNum].Name)
+			c.rememberPartialFile()
 			closeErr := c.fileOps.closeFile(c.CurrentFile, filePath)
 			c.CurrentFile = nil
 			if closeErr != nil {
@@ -2521,7 +2854,7 @@ func (c *Client) receiveData(i int) {
 		filePath := path.Join(fileInfo.FolderRemote, fileInfo.Name)
 		if positionInt64 < 0 || positionInt64%transferChunkSize != 0 || positionInt64 >= fileInfo.Size || int64(len(data)-8) != min(transferChunkSize, fileInfo.Size-positionInt64) {
 			c.mutex.Unlock()
-			c.abortTransfer("invalid data chunk range")
+			c.abortTransferWithProtocolError(errors.New("invalid data chunk range"))
 			return
 		}
 		if _, duplicate := c.receivedChunks[positionInt64]; duplicate {
@@ -2550,7 +2883,8 @@ func (c *Client) receiveData(i int) {
 			c.stop.setIdleActive(false)
 			c.CurrentFileIsClosed = true
 			log.Debug("finished receiving!")
-			closeErr := c.fileOps.closeFile(c.CurrentFile, filePath)
+			opened, statErr := c.CurrentFile.Stat()
+			closeErr := errors.Join(statErr, c.fileOps.closeFile(c.CurrentFile, filePath))
 			c.CurrentFile = nil
 			if closeErr != nil {
 				c.mutex.Unlock()
@@ -2559,6 +2893,17 @@ func (c *Client) receiveData(i int) {
 			}
 			index := c.FilesToTransferCurrentNum
 			c.mutex.Unlock()
+			root, rootErr := c.receiveRoot()
+			if rootErr != nil {
+				c.abortTransferWithError(&FileOperationError{Operation: "open output directory", Path: ".", Err: rootErr})
+				return
+			}
+			snapshot, statErr := root.Lstat(filePath)
+			rootCloseErr := root.Close()
+			if statErr != nil || rootCloseErr != nil || !os.SameFile(opened, snapshot) || !snapshot.Mode().IsRegular() || snapshot.Size() != fileInfo.Size {
+				c.abortTransferWithError(&FileOperationError{Operation: "inspect completed file", Path: filePath, Err: errors.Join(fmt.Errorf("destination changed during transfer"), statErr, rootCloseErr)})
+				return
+			}
 			if verifyErr := c.withReceiverHeartbeat(func() error {
 				return c.verifyReceivedFile(filePath, fileInfo)
 			}); verifyErr != nil {
@@ -2571,7 +2916,10 @@ func (c *Client) receiveData(i int) {
 				}
 				return
 			}
-			c.markFileFinished(index)
+			if err := c.markFileFinished(index, snapshot); err != nil {
+				c.abortTransferWithError(err)
+				return
+			}
 			c.Options.ResumeState.finished(fileInfo)
 			log.Debug("sending close-sender")
 			c.flushProgress()
@@ -2613,78 +2961,53 @@ func (c *Client) sendData(i int) {
 		}
 	}()
 
-	var readingPos int64
-	pos := uint64(0)
-	curi := float64(0)
-	for {
+	file := c.fread
+	info := c.FilesToTransfer[c.FilesToTransferCurrentNum]
+	step := transferChunkSize * int64(len(c.Options.RelayPorts))
+	for offset := int64(i) * transferChunkSize; offset < info.Size; offset += step {
 		if err := c.ctxErr(); err != nil {
-			log.Tracef("stopping send %d: %v", i, err)
 			return
 		}
-		// Read file
-		var n int
-		var errRead error
-		if math.Mod(curi, float64(len(c.Options.RelayPorts))) == float64(i) {
-			data := make([]byte, models.TCP_BUFFER_SIZE/2)
-			n, errRead = c.fread.ReadAt(data, readingPos)
-			if n > 0 {
-				// check to see if this is a chunk that the recipient wants
-				usableChunk := chunkRequested(c.CurrentFileChunkRanges, int64(pos))
-				if usableChunk {
-					if c.limiter != nil {
-						if err := c.waitForUploadBudget(i, n); err != nil {
-							if c.ctxErr() == nil {
-								c.recordTransferError(err)
-								c.abortTransfer("upload interrupted: %v", err)
-							}
-							return
-						}
-					}
-					// log.Debugf("sending chunk %d", pos)
-					posByte := make([]byte, 8)
-					binary.LittleEndian.PutUint64(posByte, pos)
-					var err error
-					var dataToSend []byte
-					if c.Options.NoCompress {
-						dataToSend, err = crypt.Encrypt(
-							append(posByte, data[:n]...),
-							c.Key,
-						)
-					} else {
-						dataToSend, err = crypt.Encrypt(
-							compress.Compress(
-								append(posByte, data[:n]...),
-							),
-							c.Key,
-						)
-					}
-					if err != nil {
-						panic(err)
-					}
-
-					err = c.conn[i+1].Send(dataToSend)
-					if err != nil {
-						panic(err)
-					}
-					c.stop.touch()
-					// time.Sleep(100 * time.Millisecond)
+		if !chunkRequested(c.CurrentFileChunkRanges, offset) {
+			continue
+		}
+		length := min(transferChunkSize, info.Size-offset)
+		data := make([]byte, 8+int(length))
+		binary.LittleEndian.PutUint64(data[:8], uint64(offset))
+		if n, err := file.ReadAt(data[8:], offset); err != nil || int64(n) != length {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			c.abortTransferWithError(&FileOperationError{Operation: "read source file", Path: file.Name(), Err: fmt.Errorf("source file changed or unreadable: %w", err)})
+			return
+		}
+		if c.limiter != nil {
+			if err := c.waitForUploadBudget(i, int(length)); err != nil {
+				if c.ctxErr() == nil {
+					c.recordTransferError(err)
+					c.abortTransfer("upload interrupted: %v", err)
 				}
+				return
 			}
 		}
-
-		if n == 0 {
-			n = models.TCP_BUFFER_SIZE / 2
+		if !c.Options.NoCompress {
+			data = compress.Compress(data)
 		}
-		readingPos += int64(n)
-		curi++
-		pos += uint64(n)
-
-		if errRead != nil {
-			if errRead == io.EOF {
-				break
-			}
-			panic(errRead)
+		packet, err := crypt.Encrypt(data, c.Key)
+		if err != nil {
+			c.recordTransferError(err)
+			c.abortTransfer("encrypt source data: %v", err)
+			return
 		}
+		if err := c.conn[i+1].Send(packet); err != nil {
+			c.recordTransferError(err)
+			c.abortTransfer("send source data: %v", err)
+			return
+		}
+		c.stop.touch()
+	}
+	if err := validateOpenSource(file, info); err != nil {
+		c.abortTransferWithError(err)
 	}
 }
 

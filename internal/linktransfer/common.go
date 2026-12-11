@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/linksocks/linksocks/linksocks"
@@ -22,6 +25,52 @@ import (
 )
 
 const defaultWSURL = "ws://l.zetx.tech"
+
+func parseByteSize(value string) (int64, error) {
+	value = strings.ToUpper(strings.TrimSpace(value))
+	if value == "" {
+		return 0, fmt.Errorf("size is empty")
+	}
+	var multiplier uint64 = 1
+	for _, unit := range []struct {
+		suffix string
+		value  uint64
+	}{
+		{suffix: "KIB", value: 1 << 10},
+		{suffix: "MIB", value: 1 << 20},
+		{suffix: "GIB", value: 1 << 30},
+		{suffix: "TIB", value: 1 << 40},
+		{suffix: "KB", value: 1000},
+		{suffix: "MB", value: 1000 * 1000},
+		{suffix: "GB", value: 1000 * 1000 * 1000},
+		{suffix: "TB", value: 1000 * 1000 * 1000 * 1000},
+		{suffix: "K", value: 1 << 10},
+		{suffix: "M", value: 1 << 20},
+		{suffix: "G", value: 1 << 30},
+		{suffix: "T", value: 1 << 40},
+		{suffix: "B", value: 1},
+	} {
+		if strings.HasSuffix(value, unit.suffix) {
+			value = strings.TrimSpace(strings.TrimSuffix(value, unit.suffix))
+			multiplier = unit.value
+			break
+		}
+	}
+	amount, err := strconv.ParseUint(value, 10, 64)
+	const maxInt64 = uint64(1<<63 - 1)
+	if err != nil || amount == 0 || amount > maxInt64/multiplier {
+		return 0, fmt.Errorf("invalid size %q: use a positive integer with B, KiB, MiB, GiB or TiB suffix", value)
+	}
+	return int64(amount * multiplier), nil
+}
+
+func writeSendInstructions(w io.Writer, commands []receiverCommand) {
+	fmt.Fprintf(w, "\nOn the other computer, choose the command for its shell:\n%s\n", formatReceiverCommands(commands))
+}
+
+func writeTransferComplete(w io.Writer) {
+	fmt.Fprintln(w, "Transfer complete.")
+}
 
 const (
 	relayPortMin = 20000
@@ -136,9 +185,10 @@ func relayAccessControl(code string, threads, dataPorts int) (*linksocks.AccessC
 }
 
 type tunnelRuntime struct {
-	close        func()
-	partnerCount func() int
-	disconnected func() <-chan struct{}
+	close          func()
+	partnerCount   func() int
+	disconnected   func() <-chan struct{}
+	awaitTransport func(context.Context) error
 }
 
 type localRelayRuntime struct {
@@ -203,21 +253,39 @@ func startSenderTunnel(ctx context.Context, t tunnelOptions, code, token string)
 	opt.WithDialAccessControl(ac)
 
 	client := linksocks.NewLinkSocksClient(os.Getenv("LINKSOCKS_TOKEN"), opt)
-	if err := client.WaitReady(ctx, 0); err != nil {
+	// The connector must be unregistered before closing its WebSocket, even when the transfer is canceled.
+	tunnelCtx, cancelTunnel := context.WithCancel(context.WithoutCancel(ctx))
+	stopStartup := context.AfterFunc(ctx, cancelTunnel)
+	if err := client.WaitReady(tunnelCtx, 0); err != nil {
+		stopStartup()
+		cancelTunnel()
 		client.Close()
 		return nil, fmt.Errorf("tunnel failed: %w", err)
 	}
-
+	if !stopStartup() || ctx.Err() != nil {
+		cancelTunnel()
+		client.Close()
+		return nil, ctx.Err()
+	}
 	if _, err := client.AddConnector(token); err != nil {
+		cancelTunnel()
 		client.Close()
 		return nil, fmt.Errorf("register connector token: %w", err)
 	}
+	closeTunnel := func() {
+		if err := client.RemoveConnector(token); err != nil {
+			logger.Debug().Err(err).Msg("Failed to unregister connector")
+		}
+		cancelTunnel()
+		client.Close()
+	}
+	if err := ctx.Err(); err != nil {
+		closeTunnel()
+		return nil, err
+	}
 
 	return &tunnelRuntime{
-		close: func() {
-			_ = client.RemoveConnector(token)
-			client.Close()
-		},
+		close:        closeTunnel,
 		partnerCount: client.GetPartnersCount,
 		disconnected: client.DisconnectedChan,
 	}, nil
@@ -225,13 +293,13 @@ func startSenderTunnel(ctx context.Context, t tunnelOptions, code, token string)
 
 func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token string) (*tunnelRuntime, error) {
 	socksHost := "127.0.0.1"
-	socksBasePort := 18700
-	socksMaxTries := 5
+	const socksMaxTries = 5
 
 	logger := newLinksocksLogger(t.Debug)
 
 	var client *linksocks.LinkSocksClient
 	var socksPort int
+	var directOnly bool
 
 	// Restrict the SOCKS5 entry to the relay ports only, so the connecting
 	// side cannot use the tunnel to reach non-croc destinations.
@@ -241,12 +309,17 @@ func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token strin
 	}
 
 	for i := 0; i < socksMaxTries; i++ {
-		port := socksBasePort + i
-		ln, err := net.Listen("tcp", net.JoinHostPort(socksHost, strconv.Itoa(port)))
-		if err != nil {
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		_ = ln.Close()
+		ln, err := net.Listen("tcp4", net.JoinHostPort(socksHost, "0"))
+		if err != nil {
+			return nil, fmt.Errorf("allocate SOCKS5 port: %w", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if err := ln.Close(); err != nil {
+			return nil, fmt.Errorf("release temporary SOCKS5 listener: %w", err)
+		}
 
 		opt := linksocks.DefaultClientOption().
 			WithWSURL(t.URL).
@@ -267,27 +340,66 @@ func startReceiverTunnel(ctx context.Context, t tunnelOptions, code, token strin
 		c := linksocks.NewLinkSocksClient(token, opt)
 		if err := c.WaitReady(ctx, 0); err != nil {
 			c.Close()
+			if errors.Is(err, syscall.EADDRINUSE) {
+				continue
+			}
 			return nil, fmt.Errorf("tunnel failed: %w", err)
 		}
 		client = c
 		socksPort = port
+		directOnly = opt.DirectMode == linksocks.DirectModeDirectOnly
 		break
 	}
 
 	if client == nil {
-		return nil, fmt.Errorf("no available SOCKS5 port in range %d-%d", socksBasePort, socksBasePort+socksMaxTries-1)
+		return nil, fmt.Errorf("could not allocate an available SOCKS5 port after %d attempts", socksMaxTries)
 	}
 
 	proxyAddress := fmt.Sprintf("%s:%d", socksHost, socksPort)
 	comm.SetSocks5Proxy(proxyAddress)
-	return &tunnelRuntime{
+	runtime := &tunnelRuntime{
 		close: func() {
 			client.Close()
 			comm.ClearSocks5Proxy(proxyAddress)
 		},
 		partnerCount: client.GetPartnersCount,
 		disconnected: client.DisconnectedChan,
-	}, nil
+	}
+	if directOnly {
+		runtime.awaitTransport = func(ctx context.Context) error {
+			return waitForDirectDataplane(ctx, client.GetPartnersCount, client.DataPath, 15*time.Second)
+		}
+	}
+	return runtime, nil
+}
+
+func waitForDirectDataplane(ctx context.Context, partnerCount func() int, dataPath func() string, timeout time.Duration) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	var connectedAt time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if partnerCount != nil && partnerCount() > 0 {
+			if connectedAt.IsZero() {
+				connectedAt = time.Now()
+			}
+			if dataPath != nil && dataPath() == "direct" {
+				return nil
+			}
+			if timeout > 0 && time.Since(connectedAt) >= timeout {
+				return fmt.Errorf("direct-only: timed out waiting for a usable direct connection")
+			}
+		} else {
+			connectedAt = time.Time{}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func setupLocalRelay(ctx context.Context, basePort, numPorts int, password string) (*localRelayRuntime, error) {

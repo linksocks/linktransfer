@@ -13,15 +13,16 @@ import (
 type Type string
 
 const (
-	TypePAKE           Type = "pake"
-	TypeExternalIP     Type = "externalip"
-	TypeFinished       Type = "finished"
-	TypeError          Type = "error"
-	TypeCloseRecipient Type = "close-recipient"
-	TypeCloseSender    Type = "close-sender"
-	TypeProgress       Type = "progress"
-	TypeRecipientReady Type = "recipientready"
-	TypeFileInfo       Type = "fileinfo"
+	TypePAKE             Type = "pake"
+	TypeExternalIP       Type = "externalip"
+	TypeFinished         Type = "finished"
+	TypeError            Type = "error"
+	TypeCloseRecipient   Type = "close-recipient"
+	TypeCloseSender      Type = "close-sender"
+	TypeProgress         Type = "progress"
+	TypeRecipientReady   Type = "recipientready"
+	TypeApprovalAccepted Type = "approval-accepted"
+	TypeFileInfo         Type = "fileinfo"
 )
 
 // Message is the possible payload for messaging

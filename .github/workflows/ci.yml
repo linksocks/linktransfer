@@ -38,6 +38,14 @@ jobs:
       - name: Run tests
         run: go test -v -race -coverprofile="coverage.txt" -covermode=atomic -coverpkg="./internal/linktransfer" "./internal/linktransfer/..."
 
+      - name: Test cancelable input and destination paths
+        run: go test -race -run '^Test(ReadInputContextCancellation|CopyToFileContextCancellation|ValidateDestinationPaths|PathCaseResolver.*|ZipRejectsSameSizeSourceMutation|ZipRejectsSameSnapshotSourceMutationDuringRead|ZipRejectsSameSnapshotMutationDuringSecondHash|ZipCancellation)$' ./third_party/croc/src/utils
+
+      - name: Test shared destination reservations and path conflicts
+        run: go test -race -run '^Test(DestinationLease.*|GitIgnoreRepositoryBoundary|GitIgnoreHonorsCoreIgnoreCase|GetFilesInfoExcludesInternalStagingArtifacts|CrocCase.*|CrocZipCase.*)$' ./third_party/croc/src/croc
+
+      - name: Test Comm write deadline renewal
+        run: go test -race ./third_party/croc/src/comm
       - name: Run bundled Croc tests
         if: runner.os == 'Linux'
         run: go test -v -race ./third_party/croc/src/...
@@ -46,5 +54,6 @@ jobs:
       - name: Test compiled client transfer
         if: runner.os == 'Linux'
         run: |
-          go build -o "$RUNNER_TEMP/lt" ./cmd/lt
-          LT_CURRENT_BINARY="$RUNNER_TEMP/lt" go test -race -count=1 -run '^TestCurrentBinary(Transfer|ZipOutput)$' ./internal/linktransfer
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/lt" ./cmd/lt
+          docker pull alpine:3.22
+          LT_CURRENT_BINARY="$RUNNER_TEMP/lt" LT_TEST_DOCKER_IMAGE=alpine:3.22 go test -race -count=1 -run '^TestCurrentBinary(Transfer|ZipOutput|CLI|FileMetadata|ExistingOutputType|DirectMode|ConcurrentReceivers|Cancellation|SenderApproval|SourceChanged|ApprovalPreview|PromptReconnect|OutputAliases|ZipStaging|ConcurrentDestination|ConcurrentCompletedFile|SlowConfirmation|PreservesDestinationChangedDuringOverwriteApproval|ResumeAuthorization|BlockedStdout|ReadonlyDirectory|ZipCancellation|InvalidUTF8|StdoutReconnect|SourceManifestChanged|GitIgnoreSemantics|MixedDestinationConflict|DestinationLeaseCrash|ContainerDestination|SourceContentChangedAfterSelection|CompletedFileContentChangedDuringArchiveApproval|ExtractedArchiveEntryContentChangedDuringApproval|ExistingArchiveDestinationChangedDuringApproval)$' ./internal/linktransfer

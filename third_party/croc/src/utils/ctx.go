@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -157,6 +158,79 @@ func HashFileCtx(ctx context.Context, fname string, algorithm string, showProgre
 	default:
 		return nil, fmt.Errorf("unsupported algorithm: %s", algorithm)
 	}
+}
+
+// HashRootFileCtx hashes a file without resolving paths outside root.
+func HashRootFileCtx(ctx context.Context, root *os.Root, name, algorithm string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if root == nil {
+		return nil, fmt.Errorf("receive root is not open")
+	}
+	before, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		target, err := root.Readlink(name)
+		if err != nil {
+			return nil, err
+		}
+		current, err := root.Lstat(name)
+		if err != nil {
+			return nil, err
+		}
+		if !SameFileSnapshot(before, current) {
+			return nil, fmt.Errorf("file changed while hashing: %q", name)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return []byte(SHA256(target)), nil
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %q", name)
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil || !SameFileSnapshot(before, opened) {
+		return nil, errors.Join(fmt.Errorf("file changed while opening for hashing: %q", name), err, file.Close())
+	}
+	reader := NewCtxFile(ctx, file)
+	section := io.NewSectionReader(reader, 0, opened.Size())
+	var hash []byte
+	switch algorithm {
+	case "imohash":
+		hash, err = IMOHashReader(section, nil)
+	case "md5":
+		hash, err = MD5HashReader(section, nil)
+	case "xxhash":
+		hash, err = XXHashReader(section, nil)
+	case "highway":
+		hash, err = HighwayHashReader(section, nil)
+	default:
+		err = fmt.Errorf("unsupported algorithm: %s", algorithm)
+	}
+	after, statErr := file.Stat()
+	closeErr := file.Close()
+	current, currentErr := root.Lstat(name)
+	if err := errors.Join(err, statErr, closeErr, currentErr); err != nil {
+		return nil, err
+	}
+	if !SameFileSnapshot(before, after) || !SameFileSnapshot(before, current) {
+		return nil, fmt.Errorf("file changed while hashing: %q", name)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return hash, nil
 }
 
 // IMOHashReader returns imohash for a SectionReader.

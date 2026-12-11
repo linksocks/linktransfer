@@ -48,6 +48,26 @@ func WithRoomTTL(ttl time.Duration) serverOptsFunc {
 		return nil
 	}
 }
+func WithHandshakeTimeout(timeout time.Duration) serverOptsFunc {
+	return func(s *server) error {
+		if timeout <= 0 {
+			return fmt.Errorf("handshake timeout must be greater than zero")
+		}
+		s.handshakeTimeout = timeout
+		return nil
+	}
+}
+
+func WithMaxConcurrentHandshakes(limit int) serverOptsFunc {
+	return func(s *server) error {
+		if limit <= 0 || limit > maxAllowedConcurrentHandshakes {
+			return fmt.Errorf("maximum concurrent handshakes must be between 1 and %d", maxAllowedConcurrentHandshakes)
+		}
+		s.maxConcurrentHandshakes = limit
+		return nil
+	}
+}
+
 func containsSlice(s []string, e string) bool {
 	for _, ss := range s {
 		if e == ss {

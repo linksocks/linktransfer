@@ -142,26 +142,38 @@ func TestThrottledTransferSurvivesIdleTimeout(t *testing.T) {
 }
 
 func TestReconnectResumesVerifiedPartialFile(t *testing.T) {
+	startPrivateRelay(t, "8465", "8466")
 	for _, overwrite := range []bool{false, true} {
 		t.Run(fmt.Sprint(overwrite), func(t *testing.T) {
-			testReconnectResumesVerifiedPartialFile(t, overwrite)
+			testReconnectResumesVerifiedPartialFile(t, "8465", overwrite, 0600, false)
 		})
 	}
 }
 
-func testReconnectResumesVerifiedPartialFile(t *testing.T, overwrite bool) {
-	startPrivateRelay(t, "8465", "8466")
+func TestReconnectResumesReadOnlyFile(t *testing.T) {
+	startPrivateRelay(t, "8495", "8496")
+	for _, overwrite := range []bool{false, true} {
+		for _, preserve := range []bool{false, true} {
+			t.Run(fmt.Sprintf("overwrite_%v_preserve_%v", overwrite, preserve), func(t *testing.T) {
+				testReconnectResumesVerifiedPartialFile(t, "8495", overwrite, 0400, preserve)
+			})
+		}
+	}
+}
+
+func testReconnectResumesVerifiedPartialFile(t *testing.T, controlPort string, overwrite bool, sourceMode os.FileMode, preservePermissions bool) {
 	name := fmt.Sprintf("croc-reconnect-%d", time.Now().UnixNano())
 	src := filepath.Join(t.TempDir(), name)
 	chunk := int(transferChunkSize)
 	payload := append(append(bytes.Repeat([]byte{7}, chunk), bytes.Repeat([]byte{8}, chunk)...), bytes.Repeat([]byte{9}, chunk)...)
-	if err := os.WriteFile(src, payload, 0600); err != nil {
+	if err := os.WriteFile(src, payload, sourceMode); err != nil {
 		t.Fatal(err)
 	}
 	defer os.Remove(name)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	sender, receiver := newOverwriteGuardPair(t, ctx, "8465", overwrite)
+	sender, receiver := newOverwriteGuardPair(t, ctx, controlPort, overwrite)
+	receiver.Options.PreservePermissions = preservePermissions
 	state := &ResumeState{}
 	receiver.Options.ResumeState = state
 	senderOptions, receiverOptions := sender.Options, receiver.Options
@@ -195,6 +207,10 @@ func testReconnectResumesVerifiedPartialFile(t *testing.T, overwrite bool) {
 		t.Fatalf("unexpected partial file: size=%d err=%v", len(partial), err)
 	}
 
+	if info, err := os.Stat(name); err != nil || info.Mode().Perm()&0200 == 0 {
+		t.Fatalf("partial file must remain writable: %v, %v", info, err)
+	}
+
 	old := os.Stdin
 	input, err := os.Open(os.DevNull)
 	if err != nil {
@@ -222,6 +238,9 @@ func testReconnectResumesVerifiedPartialFile(t *testing.T, overwrite bool) {
 	got, err := os.ReadFile(name)
 	if sendErr != nil || recvErr != nil || err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("reconnect failed: send=%v recv=%v read=%v identical=%v", sendErr, recvErr, err, bytes.Equal(got, payload))
+	}
+	if info, err := os.Stat(name); err != nil || (preservePermissions && info.Mode().Perm() != sourceMode) || (!preservePermissions && info.Mode().Perm()&0200 == 0) {
+		t.Fatalf("unexpected permissions after resume: %v, %v", info, err)
 	}
 	if len(offsets) != 2 || offsets[0] != transferChunkSize || offsets[1] != 2*transferChunkSize {
 		t.Fatalf("resume wrote wrong chunks: %v", offsets)

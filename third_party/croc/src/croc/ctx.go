@@ -4,6 +4,7 @@ package croc
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,7 @@ type stop struct {
 	stopChan          chan struct{} // peer discovery
 	run               func(debugLevel string, host string, port string, password string, banner ...string) (err error)
 	hash              func(fname string, algorithm string, showProgress ...bool) (hash256 []byte, err error)
+	hashRoot          func(root *os.Root, name, algorithm string, showProgress ...bool) ([]byte, error)
 	gui               bool
 	lastActivityNanos atomic.Int64
 	idleTimeout       atomic.Int64
@@ -40,6 +42,9 @@ func newStop(ctx context.Context) *stop {
 		ctx = context.Background()
 	}
 	s.ctx, s.cancel = context.WithCancel(ctx)
+	s.hashRoot = func(root *os.Root, name, algorithm string, showProgress ...bool) ([]byte, error) {
+		return utils.HashRootFileCtx(s.ctx, root, name, algorithm)
+	}
 	s.setIdleTimeout(60 * time.Second)
 	s.touch()
 
@@ -99,8 +104,27 @@ func (s *stop) done() {
 	log.Trace("croc done")
 }
 
+func waitForParentContextShutdown(ctx context.Context, stop <-chan struct{}, onCancel func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-ctx.Done():
+	case <-stop:
+		if ctx.Err() == nil {
+			return
+		}
+	}
+	if onCancel != nil {
+		onCancel()
+	}
+}
+
 // NewCtx creates a client with context support
 func NewCtx(ctx context.Context, ops Options) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Create a regular c
 	c, err := New(ops)
 	if err != nil {
@@ -115,19 +139,24 @@ func NewCtx(ctx context.Context, ops Options) (*Client, error) {
 		return utils.HashFileCtx(c.stop.ctx, fname, algorithm, showProgress...)
 	}
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			log.Trace("parent context canceled")
-			c.SendError()
-			c.closeConnections()
-		case <-c.stopChan:
-			// for stop goroutine
-		}
-		log.Trace("croc NewCtx done")
-	}()
+	go waitForParentContextShutdown(ctx, c.stopChan, func() {
+		log.Trace("parent context canceled")
+		c.SendError()
+		c.closeConnections()
+	})
 
 	return c, nil
+}
+
+func (s *stop) hashRootFile(root *os.Root, name, algorithm string, showProgress ...bool) ([]byte, error) {
+	if s != nil && s.hashRoot != nil {
+		return s.hashRoot(root, name, algorithm, showProgress...)
+	}
+	ctx := context.Background()
+	if s != nil && s.ctx != nil {
+		ctx = s.ctx
+	}
+	return utils.HashRootFileCtx(ctx, root, name, algorithm)
 }
 
 // ctxErr checks whether it is necessary to interrupt my loops and goroutines
@@ -152,10 +181,17 @@ func (s *stop) Cancel() {
 
 // SendError tells the peer to interrupt their loops and goroutines
 func (c *Client) SendError() {
-	c.SendErrorMessage("transfer interrupted")
+	err := c.transferError()
+	if err == nil {
+		return
+	}
+	message := err.Error()
+	if safeMessage, ok := peerFileOperationMessage(err); ok {
+		message = safeMessage
+	}
+	c.SendErrorMessage(message)
 }
 
-// SendErrorMessage tells the peer to interrupt their loops and goroutines.
 func (c *Client) SendErrorMessage(msg string) {
 	if c.Key != nil && len(c.conn) > 0 && c.conn[0] != nil {
 		// Prefer the locked control sender when available.
@@ -211,12 +247,28 @@ func (c *Client) abortTransferWithError(err error) {
 	c.abortTransfer("local file operation failed: %v", err)
 }
 
+func (c *Client) abortTransferWithProtocolError(err error) {
+	if !c.recordTransferError(err) {
+		return
+	}
+	c.abortTransfer("%v", err)
+}
+
 func (c *Client) abortTransfer(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
+	peerMessage := msg
+	for _, arg := range args {
+		if err, ok := arg.(error); ok {
+			if safeMessage, ok := peerFileOperationMessage(err); ok {
+				peerMessage = safeMessage
+				break
+			}
+		}
+	}
 	if !c.Options.SilenceInstructions {
 		log.Error(msg)
 	}
 	c.stop.Cancel()
-	c.SendErrorMessage(msg)
+	c.SendErrorMessage(peerMessage)
 	c.closeConnections()
 }

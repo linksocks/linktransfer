@@ -2,13 +2,18 @@ package linktransfer
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/linksocks/linksocks/linksocks"
 	"github.com/linksocks/linktransfer/third_party/croc/src/croc"
@@ -38,12 +43,15 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 		Short: "Send files or folders to another computer",
 		Long:  "Send one or more files or folders to another computer.\n\nThe transfer uses the linksocks relay and may establish a direct connection when available.",
 		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("text") && len(args) > 0 {
+				return fmt.Errorf("cannot combine --text with file or directory paths")
+			}
 			if len(args) == 0 && text == "" {
 				return fmt.Errorf("must specify at least one path, or use --text")
 			}
 			return nil
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 			status := func(format string, args ...any) {
 				if !quiet {
 					fmt.Fprintf(os.Stderr, format, args...)
@@ -53,34 +61,48 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 				return err
 			}
 			if code == "" {
-				code = getRandomCode()
+				generatedCode, codeErr := getRandomCode()
+				if codeErr != nil {
+					return codeErr
+				}
+				code = generatedCode
 			}
 			fnames := make([]string, 0, len(args)+1)
 			for _, a := range args {
 				fnames = append(fnames, filepath.Clean(a))
 			}
 			if text != "" {
-				fname, err := writeTempTextFile(text)
+				fname, tempInfo, tempHash, err := writeTempTextFile(text)
 				if err != nil {
 					return err
 				}
-				defer os.Remove(fname)
+				defer func() {
+					runErr = errors.Join(runErr, removeTempFileIfSame(fname, tempInfo, tempHash))
+				}()
 				fnames = append(fnames, fname)
 			}
 
 			ops := buildSendOptions(code, text, zipFolder, noCompress, gitIgnore, yes, ask, quiet, exclude, throttleUpload)
 
-			filesInfo, emptyFolders, totalFolders, err := croc.GetFilesInfo(fnames, ops.ZipFolder, ops.GitIgnore, ops.Exclude)
+			var archiveOutput io.Writer = os.Stderr
+			if quiet {
+				archiveOutput = io.Discard
+			}
+			filesInfo, emptyFolders, totalFolders, err := croc.GetFilesInfoWithContext(ctx, fnames, ops.ZipFolder, ops.GitIgnore, ops.Exclude, archiveOutput, "")
 			if err != nil {
 				return err
 			}
 			defer func() {
 				for _, file := range filesInfo {
 					if file.TempFile {
-						_ = os.Remove(filepath.Join(file.FolderSource, file.Name))
+						runErr = errors.Join(runErr, croc.RemoveTemporaryFile(file))
 					}
 				}
 			}()
+
+			if len(filesInfo) == 0 && len(emptyFolders) == 0 {
+				return fmt.Errorf("no files or directories to send after filtering")
+			}
 
 			basePort := relayBasePortFromCode(code, tunnel.Threads)
 			relay, err := setupLocalRelay(ctx, basePort, tunnel.Threads, ops.RelayPassword)
@@ -105,8 +127,9 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 			}
 			defer trt.close()
 
-			recvHint := recvCommand(code, tunnel)
-			status("\nOn the other computer run:\n  %s\n\n", recvHint)
+			recvCommands := receiverCommands(code, tunnel)
+			recvHint := formatReceiverCommands(recvCommands)
+			writeSendInstructions(os.Stderr, recvCommands)
 
 			// Keep the sender available after a live receiver drops.
 			const maxRetries = 3
@@ -164,16 +187,14 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 				case peerErr := <-receiverDisconnect:
 					sendErr = waitForTransferAfterPeerDisconnect(done, peerErr, cancelAttempt)
 				case <-relay.failed:
-					cancelAttempt()
-					return fmt.Errorf("local relay stopped: %w", relay.failureError())
+					return errors.Join(fmt.Errorf("local relay stopped: %w", relay.failureError()), cancelAndWaitForTransfer(done, cancelAttempt))
 				case <-ctx.Done():
-					cancelAttempt()
-					return ctx.Err()
+					return errors.Join(ctx.Err(), cancelAndWaitForTransfer(done, cancelAttempt))
 				}
 				cancelAttempt()
 
 				if sendErr == nil {
-					status("Transfer complete.\n")
+					writeTransferComplete(os.Stderr)
 					return nil
 				}
 
@@ -230,32 +251,131 @@ func newSendCmd(ctx context.Context) *cobra.Command {
 	cmd.Flags().BoolVar(&gitIgnore, "git", false, "Respect .gitignore and skip ignored files")
 	cmd.Flags().StringSliceVar(&exclude, "exclude", nil, "Exclude files matching any of the comma-separated strings")
 	cmd.Flags().StringVar(&throttleUpload, "throttleUpload", "", "Throttle upload speed (e.g. 500k)")
-	cmd.Flags().BoolVar(&yes, "yes", false, "Automatically agree to all prompts")
-	cmd.Flags().BoolVar(&ask, "ask", false, "Require confirmation on both machines")
-	cmd.Flags().BoolVar(&quiet, "quiet", false, "Disable all output")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Automatically agree to local prompts")
+	cmd.Flags().BoolVar(&ask, "ask", false, "Confirm the receiver machine before sending")
+	cmd.Flags().BoolVar(&quiet, "quiet", false, "Suppress progress output (confirmation prompts remain visible)")
 	addTunnelFlags(cmd, &tunnel)
 
 	return cmd
 }
 
-// recvCommand renders the receiver command for the current tunnel settings so
-// the printed hint always matches the sender's relay address and port layout.
+// recvCommand renders the POSIX receiver command for compatibility with existing callers.
 func recvCommand(code string, t tunnelOptions) string {
-	parts := []string{"lt", "recv", quoteShellArg(code)}
+	return renderReceiverCommand(receiverCommandArgs(code, t), receiverShellPOSIX)
+}
+
+type receiverShell string
+
+const (
+	receiverShellPOSIX      receiverShell = "posix"
+	receiverShellPowerShell receiverShell = "powershell"
+	receiverShellCMD        receiverShell = "cmd"
+)
+
+type receiverCommand struct {
+	label   string
+	command string
+}
+
+func receiverCommandArgs(code string, t tunnelOptions) []string {
+	args := []string{"lt", "recv"}
+	if strings.HasPrefix(code, "-") || strings.TrimSpace(code) != code {
+		args = append(args, "--code")
+	}
+	args = append(args, code)
 	if t.URL != defaultWSURL {
-		parts = append(parts, "--url", quoteShellArg(t.URL))
+		args = append(args, "--url", t.URL)
 	}
 	if t.Threads != defaultThreads {
-		parts = append(parts, "--threads", strconv.Itoa(t.Threads))
+		args = append(args, "--threads", strconv.Itoa(t.Threads))
 	}
 	if t.DirectMode != "" && t.DirectMode != string(linksocks.DirectModeAuto) {
-		parts = append(parts, "--direct-mode", t.DirectMode)
+		args = append(args, "--direct-mode", t.DirectMode)
+	}
+	return args
+}
+
+func receiverCommands(code string, t tunnelOptions) []receiverCommand {
+	args := receiverCommandArgs(code, t)
+	return []receiverCommand{
+		{label: "POSIX (sh/bash)", command: renderReceiverCommand(args, receiverShellPOSIX)},
+		{label: "PowerShell", command: renderReceiverCommand(args, receiverShellPowerShell)},
+		{label: "Command Prompt (CMD; uses PowerShell)", command: renderReceiverCommand(args, receiverShellCMD)},
+	}
+}
+
+func formatReceiverCommands(commands []receiverCommand) string {
+	var output strings.Builder
+	for _, command := range commands {
+		fmt.Fprintf(&output, "%s:\n  %s\n", command.label, command.command)
+	}
+	return output.String()
+}
+
+func renderReceiverCommand(args []string, shell receiverShell) string {
+	quoted := make([]string, len(args))
+	switch shell {
+	case receiverShellPowerShell:
+		for i, arg := range args {
+			quoted[i] = quotePowerShellArg(arg)
+		}
+		return "& " + strings.Join(quoted, " ")
+	case receiverShellCMD:
+		return renderCMDCommand(args)
+	default:
+		return renderPOSIXReceiverCommand(args)
+	}
+}
+
+func renderPOSIXReceiverCommand(args []string) string {
+	if len(args) < 3 {
+		return strings.Join(args, " ")
+	}
+	parts := []string{args[0], args[1]}
+	index := 2
+	if args[index] == "--code" && index+1 < len(args) {
+		parts = append(parts, args[index], quoteShellArg(args[index+1]))
+		index += 2
+	} else {
+		parts = append(parts, quoteShellArg(args[index]))
+		index++
+	}
+	for index < len(args) {
+		flag := args[index]
+		index++
+		if index >= len(args) {
+			parts = append(parts, quoteShellArg(flag))
+			break
+		}
+		value := args[index]
+		index++
+		if flag == "--threads" || flag == "--direct-mode" {
+			parts = append(parts, flag, value)
+		} else {
+			parts = append(parts, flag, quoteShellArg(value))
+		}
 	}
 	return strings.Join(parts, " ")
 }
 
-// quoteShellArg keeps ordinary arguments compatible with common command shells
-// and uses POSIX single-quote escaping when expansion or escaping is possible.
+func quotePowerShellArg(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func renderCMDCommand(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = quotePowerShellArg(arg)
+	}
+	script := "$ErrorActionPreference = 'Stop'\n& " + strings.Join(quoted, " ") + "\nexit $LASTEXITCODE"
+	units := utf16.Encode([]rune(script))
+	encoded := make([]byte, len(units)*2)
+	for i, unit := range units {
+		binary.LittleEndian.PutUint16(encoded[i*2:], unit)
+	}
+	return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + base64.StdEncoding.EncodeToString(encoded)
+}
+
 func quoteShellArg(value string) string {
 	quoted := strconv.Quote(value)
 	if quoted == `"`+value+`"` && !strings.ContainsAny(value, "$`!") {
@@ -263,7 +383,6 @@ func quoteShellArg(value string) string {
 	}
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
-
 func buildSendOptions(code, text string, zipFolder, noCompress, gitIgnore, yes, ask, quiet bool, exclude []string, throttleUpload string) croc.Options {
 	ops := croc.Options{IsSender: true}
 	applyCommonCrocOptions(&ops)

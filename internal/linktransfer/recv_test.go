@@ -106,6 +106,19 @@ func TestRecvCommandHasOverwriteFlag(t *testing.T) {
 	}
 }
 
+func TestYesAndOverwriteUseAutomaticPathConflictResolution(t *testing.T) {
+	yesOptions := buildRecvOptions("test-code", 4, false, true, false, false)
+	if !yesOptions.Overwrite {
+		t.Fatal("--yes must enable automatic path conflict resolution")
+	}
+
+	var overwriteOptions croc.Options
+	configureRecvAttemptOptions(&overwriteOptions, true, false)
+	if !overwriteOptions.Overwrite {
+		t.Fatal("--overwrite must enable automatic path conflict resolution")
+	}
+}
+
 func TestApplyDirectMode(t *testing.T) {
 	opt := linksocks.DefaultClientOption()
 	if err := applyDirectMode(opt, "relay-only"); err != nil {
@@ -176,6 +189,19 @@ func TestWaitForTransferAfterPeerDisconnectPrefersCompletion(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("completed transfer should not be canceled")
 	default:
+	}
+}
+
+func TestPeerDisconnectDoesNotRetryUnstoppedTransfer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error)
+	err := waitForTransferAfterPeerDisconnect(done, io.EOF, cancel)
+	if ctx.Err() == nil {
+		t.Fatal("old transfer was not canceled")
+	}
+	if !isPermanentTransferError(err) {
+		t.Fatalf("retry allowed while the previous transfer is still running: %v", err)
 	}
 }
 

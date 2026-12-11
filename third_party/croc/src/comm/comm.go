@@ -62,6 +62,8 @@ var MAGIC_BYTES = []byte("croc")
 
 const maxCommMessageSize = 64 << 20
 
+const commIdleTimeout = 3 * time.Hour
+
 func validateCommMessageSize(size uint64) error {
 	if size > maxCommMessageSize {
 		return fmt.Errorf("message size %d exceeds maximum %d", size, maxCommMessageSize)
@@ -72,6 +74,7 @@ func validateCommMessageSize(size uint64) error {
 // Comm is some basic TCP communication
 type Comm struct {
 	connection net.Conn
+	writeMu    sync.Mutex
 }
 
 // NewConnection gets a new comm to a tcp address
@@ -209,13 +212,13 @@ func dialProxyContext(ctx context.Context, dialer proxy.Dialer, address string, 
 
 // New returns a new comm
 func New(c net.Conn) *Comm {
-	if err := c.SetReadDeadline(time.Now().Add(3 * time.Hour)); err != nil {
+	if err := c.SetReadDeadline(time.Now().Add(commIdleTimeout)); err != nil {
 		log.Warnf("error setting read deadline: %v", err)
 	}
-	if err := c.SetDeadline(time.Now().Add(3 * time.Hour)); err != nil {
+	if err := c.SetDeadline(time.Now().Add(commIdleTimeout)); err != nil {
 		log.Warnf("error setting overall deadline: %v", err)
 	}
-	if err := c.SetWriteDeadline(time.Now().Add(3 * time.Hour)); err != nil {
+	if err := c.SetWriteDeadline(time.Now().Add(commIdleTimeout)); err != nil {
 		log.Errorf("error setting write deadline: %v", err)
 	}
 	comm := new(Comm)
@@ -242,7 +245,54 @@ func (c *Comm) Close() {
 	}
 }
 
-func (c *Comm) Write(b []byte) (n int, err error) {
+func (c *Comm) Write(b []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeFrameContext(context.Background(), b, true)
+}
+
+// WriteContext writes one framed message and interrupts a blocked write when ctx is cancelled.
+func (c *Comm) WriteContext(ctx context.Context, b []byte, deadline time.Time) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := c.connection.SetWriteDeadline(deadline); err != nil {
+		return 0, fmt.Errorf("connection.SetWriteDeadline failed: %w", err)
+	}
+	if ctx.Done() == nil {
+		defer c.connection.SetWriteDeadline(time.Time{})
+		return c.writeFrameContext(ctx, b, false)
+	}
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.connection.SetWriteDeadline(time.Now())
+		close(cancelled)
+	})
+	defer func() {
+		if !stop() {
+			<-cancelled
+		}
+		_ = c.connection.SetWriteDeadline(time.Time{})
+	}()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.writeFrameContext(ctx, b, false)
+	if err != nil && ctx.Err() != nil {
+		return n, ctx.Err()
+	}
+	return n, err
+}
+
+func (c *Comm) writeFrameContext(ctx context.Context, b []byte, refreshDeadline bool) (int, error) {
 	if err := validateCommMessageSize(uint64(len(b))); err != nil {
 		return 0, err
 	}
@@ -251,21 +301,42 @@ func (c *Comm) Write(b []byte) (n int, err error) {
 	binary.LittleEndian.PutUint32(frame[4:8], uint32(len(b)))
 	copy(frame[8:], b)
 
-	for n < len(frame) {
-		written, writeErr := c.connection.Write(frame[n:])
-		n += written
+	frameWritten := 0
+	for frameWritten < len(frame) {
+		if err := ctx.Err(); err != nil {
+			return max(0, min(len(b), frameWritten-8)), err
+		}
+		if refreshDeadline {
+			if err := c.connection.SetWriteDeadline(time.Now().Add(commIdleTimeout)); err != nil {
+				return max(0, min(len(b), frameWritten-8)), fmt.Errorf("connection.SetWriteDeadline failed: %w", err)
+			}
+		}
+		written, writeErr := c.connection.Write(frame[frameWritten:])
+		if written < 0 || written > len(frame)-frameWritten {
+			return max(0, min(len(b), frameWritten-8)), fmt.Errorf("connection.Write returned invalid byte count %d", written)
+		}
+		frameWritten += written
+		payloadWritten := max(0, min(len(b), frameWritten-8))
 		if writeErr != nil {
-			return n, fmt.Errorf("connection.Write failed: %w", writeErr)
+			return payloadWritten, fmt.Errorf("connection.Write failed: %w", writeErr)
 		}
 		if written == 0 {
-			return n, io.ErrShortWrite
+			return payloadWritten, io.ErrShortWrite
 		}
 	}
-	return n, nil
+	return len(b), nil
+}
+func (c *Comm) Read() (buf []byte, numBytes int, bs []byte, err error) {
+	return c.readUntil(time.Now().Add(commIdleTimeout))
 }
 
-func (c *Comm) Read() (buf []byte, numBytes int, bs []byte, err error) {
-	if err = c.connection.SetReadDeadline(time.Now().Add(3 * time.Hour)); err != nil {
+func (c *Comm) ReceiveUntil(deadline time.Time) ([]byte, error) {
+	b, _, _, err := c.readUntil(deadline)
+	return b, err
+}
+
+func (c *Comm) readUntil(deadline time.Time) (buf []byte, numBytes int, bs []byte, err error) {
+	if err = c.connection.SetReadDeadline(deadline); err != nil {
 		log.Warnf("error setting read deadline: %v", err)
 	}
 

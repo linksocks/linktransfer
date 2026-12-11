@@ -25,6 +25,9 @@ func TestRecvCommandShellRoundTrip(t *testing.T) {
 		{"quotes", "share-'\"$LT_HINT_TEST"},
 		{"backslash", "share-\\literal"},
 		{"exclamation", "share-!123"},
+		{"leading_hyphen", "-example-code"},
+		{"leading_double_hyphen", "--example-code"},
+		{"surrounding_spaces", " abc123 "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hint := recvCommand(tc.code, tunnelOptions{URL: url, Threads: 8, DirectMode: "relay-only"})
@@ -38,6 +41,9 @@ func TestRecvCommandShellRoundTrip(t *testing.T) {
 				got[i] = string(part)
 			}
 			want := []string{"recv", tc.code, "--url", url, "--threads", "8", "--direct-mode", "relay-only"}
+			if tc.name == "leading_hyphen" || tc.name == "leading_double_hyphen" || tc.name == "surrounding_spaces" {
+				want = []string{"recv", "--code", tc.code, "--url", url, "--threads", "8", "--direct-mode", "relay-only"}
+			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("receiver arguments = %q, want %q", got, want)
 			}

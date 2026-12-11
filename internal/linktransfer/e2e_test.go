@@ -21,6 +21,11 @@ const e2eTunnelToken = "lt-e2e-tunnel"
 
 func startLocalWSRelay(t *testing.T) string {
 	t.Helper()
+	return startLocalWSRelayWithDirect(t, false)
+}
+
+func startLocalWSRelayWithDirect(t *testing.T, direct bool) string {
+	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -33,6 +38,7 @@ func startLocalWSRelay(t *testing.T) string {
 	srv := linksocks.NewLinkSocksServer(linksocks.DefaultServerOption().
 		WithWSHost("127.0.0.1").
 		WithWSPort(port).
+		WithDirectEnable(direct).
 		WithLogger(newLinksocksLogger(false)))
 	if err := srv.WaitReady(ctx, 10*time.Second); err != nil {
 		cancel()

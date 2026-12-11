@@ -51,8 +51,13 @@ func TestCurrentBinaryZipOutput(t *testing.T) {
 			if sr.err != nil || rr.err != nil {
 				t.Fatalf("send=%v recv=%v; sender=%s receiver=%s", sr.err, rr.err, sr.output, rr.output)
 			}
-			if tc.quiet && len(rr.output) != 0 {
-				t.Fatalf("quiet receiver printed output: %q", rr.output)
+			if tc.quiet {
+				if !bytes.Contains(sr.output, []byte("Transfer complete.")) || bytes.Contains(sr.output, []byte("Zipping")) {
+					t.Fatalf("quiet sender completion/progress output = %q", sr.output)
+				}
+				if !bytes.Contains(rr.output, []byte("Transfer complete.")) || bytes.Contains(rr.output, []byte("Unzipping file")) {
+					t.Fatalf("quiet receiver completion/progress output = %q", rr.output)
+				}
 			}
 			if !tc.quiet && !bytes.Contains(rr.output, []byte("Unzipping file")) {
 				t.Fatalf("normal receiver did not print extraction progress: %q", rr.output)

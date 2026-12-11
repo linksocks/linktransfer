@@ -102,6 +102,10 @@ func TestGetFilesInfoZipCreatesUniqueArchivesForCaseInsensitiveBaseNames(t *test
 func TestSendZipCleansTemporaryArchiveWhenTunnelStartupFails(t *testing.T) {
 	workDir := t.TempDir()
 	withWorkingDirectory(t, workDir)
+	staging := t.TempDir()
+	for _, key := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(key, staging)
+	}
 
 	source := filepath.Join(workDir, "data")
 	mustWriteFile(t, filepath.Join(source, "file.txt"), "payload")
@@ -119,7 +123,7 @@ func TestSendZipCleansTemporaryArchiveWhenTunnelStartupFails(t *testing.T) {
 		t.Fatal("send command unexpectedly succeeded without a relay server")
 	}
 
-	matches, err := filepath.Glob(filepath.Join(workDir, "data*.zip"))
+	matches, err := filepath.Glob(filepath.Join(staging, "data*.zip"))
 	if err != nil {
 		t.Fatal(err)
 	}

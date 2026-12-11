@@ -12,6 +12,9 @@ func (c *Client) validateFileRequest(request RemoteFileRequest) error {
 	}
 	size := c.FilesToTransfer[index].Size
 	ranges := request.CurrentFileChunkRanges
+	if len(ranges) > maxRemoteFileRequestRanges {
+		return fmt.Errorf("invalid file request: too many chunk ranges")
+	}
 	if size <= 0 {
 		return fmt.Errorf("invalid file request: file has no data")
 	}

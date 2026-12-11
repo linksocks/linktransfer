@@ -1,6 +1,7 @@
 package croc
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,31 @@ func (e *FileOperationError) Error() string {
 
 func (e *FileOperationError) Unwrap() error {
 	return e.Err
+}
+
+func peerFileOperationMessage(err error) (string, bool) {
+	var fileErr *FileOperationError
+	if errors.As(err, &fileErr) && fileErr != nil {
+		if fileErr.Operation == "" {
+			return "local file operation failed", true
+		}
+		return fmt.Sprintf("local file operation failed: could not %s", fileErr.Operation), true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr != nil {
+		if pathErr.Op == "" {
+			return "local file operation failed", true
+		}
+		return fmt.Sprintf("local file operation failed: could not %s", pathErr.Op), true
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) && linkErr != nil {
+		if linkErr.Op == "" {
+			return "local file operation failed", true
+		}
+		return fmt.Sprintf("local file operation failed: could not %s", linkErr.Op), true
+	}
+	return "", false
 }
 
 type receiverFileOperations struct {

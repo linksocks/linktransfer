@@ -293,8 +293,11 @@ func TestCrocReceiveLocalFileErrorReturns(t *testing.T) {
 	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
 
 	var fileErr *FileOperationError
-	if !errors.As(recvErr, &fileErr) || fileErr.Operation != "create file" {
-		t.Fatalf("receive error = %v, want a typed local file creation error", recvErr)
+	if !errors.As(recvErr, &fileErr) || fileErr.Operation != "inspect file" || fileErr.Path != targetName {
+		t.Fatalf("receive error = %v, want a typed output inspection error", recvErr)
+	}
+	if info, err := os.Lstat(targetName); err != nil || !info.IsDir() {
+		t.Fatalf("existing directory was not preserved: %v, %v", info, err)
 	}
 	if sendErr == nil || !strings.Contains(sendErr.Error(), "local file operation failed") {
 		t.Fatalf("send error = %v, want the receiver's local file error", sendErr)

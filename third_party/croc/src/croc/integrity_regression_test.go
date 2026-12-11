@@ -144,6 +144,106 @@ func TestCompletionControlFailureReleasesMutex(t *testing.T) {
 	c.mutex.Unlock()
 }
 
+func TestReceiveDataRejectsInvalidCiphertextWithoutPanicking(t *testing.T) {
+	client, err := New(Options{SharedSecret: "review-test", Curve: "p256", NoCompress: true, SilenceInstructions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client.stop = newStop(ctx)
+	client.Key = make([]byte, 32)
+	left, right := net.Pipe()
+	client.conn[1] = comm.New(left)
+	defer right.Close()
+
+	panics := make(chan any, 1)
+	go func() {
+		defer func() { panics <- recover() }()
+		client.receiveData(0)
+	}()
+	if err := comm.New(right).Send([]byte("invalid encrypted frame")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case panicValue := <-panics:
+		if panicValue != nil {
+			t.Fatalf("receiveData panicked on invalid ciphertext: %v", panicValue)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("receiveData did not stop after invalid ciphertext")
+	}
+	if client.stop.ctx.Err() == nil {
+		t.Fatal("receiveData did not cancel the transfer after invalid ciphertext")
+	}
+	if client.transferError() == nil {
+		t.Fatal("receiveData did not preserve the invalid-frame error")
+	}
+}
+
+func TestReceiveDataPreservesMalformedFrameErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		payload    []byte
+		noCompress bool
+		fileSize   int64
+	}{
+		{name: "decompression", payload: []byte("not a compressed frame")},
+		{name: "short frame", payload: []byte{1, 2, 3}, noCompress: true},
+		{name: "invalid chunk range", payload: append([]byte{1, 0, 0, 0, 0, 0, 0, 0}, 'x'), noCompress: true, fileSize: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New(Options{SharedSecret: "review-test", Curve: "p256", NoCompress: tc.noCompress, SilenceInstructions: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client.stop = newStop(ctx)
+			defer client.stop.Cancel()
+			client.Key = make([]byte, 32)
+			if tc.fileSize > 0 {
+				file, err := os.CreateTemp(t.TempDir(), "malformed-frame")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				client.CurrentFile = file
+				client.FilesToTransfer = []FileInfo{{Size: tc.fileSize}}
+			}
+			left, right := net.Pipe()
+			client.conn[1] = comm.New(left)
+			defer left.Close()
+			defer right.Close()
+
+			panics := make(chan any, 1)
+			go func() {
+				defer func() { panics <- recover() }()
+				client.receiveData(0)
+			}()
+			packet, err := crypt.Encrypt(tc.payload, client.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := comm.New(right).Send(packet); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case panicValue := <-panics:
+				if panicValue != nil {
+					t.Fatalf("receiveData panicked: %v", panicValue)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("receiveData did not stop after malformed frame")
+			}
+			if client.transferError() == nil {
+				t.Fatal("malformed frame error was not preserved")
+			}
+		})
+	}
+}
+
 func TestThrottledSendStopsOnCancel(t *testing.T) {
 	c, err := New(Options{IsSender: true, SharedSecret: "review-test", NoCompress: true, ThrottleUpload: "1k", RelayPorts: []string{"data"}})
 	if err != nil {
@@ -158,6 +258,7 @@ func TestThrottledSendStopsOnCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.fread = file
+	c.FilesToTransfer = []FileInfo{{Size: 2048}}
 	if !c.limiter.AllowN(time.Now(), c.limiter.Burst()) {
 		t.Fatal("could not consume initial burst")
 	}
@@ -220,14 +321,14 @@ func TestSlowChecksumKeepsSenderAlive(t *testing.T) {
 	defer cancel()
 	sender, receiver := newOverwriteGuardPair(t, ctx, "8453", true)
 	sender.stop.setIdleTimeout(1500 * time.Millisecond)
-	originalHash := receiver.stop.hash
-	receiver.stop.hash = func(filename, algorithm string, progress ...bool) ([]byte, error) {
+	originalHash := receiver.stop.hashRoot
+	receiver.stop.hashRoot = func(root *os.Root, filename, algorithm string, progress ...bool) ([]byte, error) {
 		select {
 		case <-time.After(3500 * time.Millisecond):
 		case <-receiver.stop.ctx.Done():
 			return nil, receiver.stop.ctx.Err()
 		}
-		return originalHash(filename, algorithm, progress...)
+		return originalHash(root, filename, algorithm, progress...)
 	}
 	sendErr, recvErr := sendAndReceive(t, sender, receiver, source)
 	data, err := os.ReadFile(name)

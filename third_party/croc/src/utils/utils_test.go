@@ -289,6 +289,23 @@ func TestIsLocalIP(t *testing.T) {
 	assert.True(t, IsLocalIP("192.168.0.14:9009"))
 }
 
+func TestIsLocalIPRequiresAnExactIPHost(t *testing.T) {
+	for _, address := range []string{
+		"127.0.0.1.attacker.example:9009",
+		"transfer-127.0.0.1.example:9009",
+	} {
+		if IsLocalIP(address) {
+			t.Errorf("IsLocalIP(%q) = true, want false", address)
+		}
+	}
+	if !IsLocalIP("127.0.0.1:9009") {
+		t.Fatal("loopback address was not recognized")
+	}
+	if !IsLocalIP("127.0.0.1") {
+		t.Fatal("bare loopback address was not recognized")
+	}
+}
+
 func TestValidFileName(t *testing.T) {
 	assert.Nil(t, ValidFileName("中文.csl"))
 	assert.Nil(t, ValidFileName("[something].csl"))
